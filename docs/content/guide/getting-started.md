@@ -2,7 +2,7 @@
 title: Getting Started
 type: docs
 weight: 1
-prev: /
+prev: /why-cagey
 next: /guide/supported-agents
 ---
 

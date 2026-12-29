@@ -48,7 +48,6 @@ Config directories: `~/.pi/agent` and `~/.omp/agent`
 
 ## Approval Prompts: `cagey-ui` vs Terminal
 
-How you approve permission requests depends on which agent you're running:
+Across all five supported agents (`claude`, `codex`, `agy`, `pi`, and `omp`), permission requests from `cagey`'s `request_*` tools, hardware-key commit-signing banners, and `git push` confirmations appear in the native `cagey-ui` window (and pending `request_*` calls can also be approved from any terminal tab using `cagey pending` and `cagey approve`).
 
-- **Claude Code, Codex CLI, and Antigravity CLI** route permission requests to the native `cagey-ui` floating window (and can also be approved from any terminal tab using `cagey pending` and `cagey approve`).
-- **Pi and Oh My Pi** prompt inline inside their terminal UI when running interactively, and fall back to `cagey-ui` automatically when running headless.
+When running `pi` or `omp` interactively, first-time confirmation prompts for unallowlisted third-party tool calls appear inline inside their terminal UI.

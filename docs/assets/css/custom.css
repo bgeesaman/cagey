@@ -5,3 +5,28 @@
     align-self: flex-start;
   }
 }
+
+.content img[src*="/images/ui/"] {
+  display: block;
+  border-radius: 10px;
+  border: 1px solid rgba(128, 138, 158, 0.22);
+  margin: 0.85rem auto 1.15rem;
+}
+
+/* Uniform 0.393x Retina display scale across all Overview UI cards so UI font size stays identical top to bottom */
+.content img[src*="timeline-overview.png"] {
+  max-width: min(100%, 680px);
+}
+
+.content img[src*="approval-mount-prompt.png"],
+.content img[src*="approval-prompt.png"] {
+  max-width: min(100%, 431px);
+}
+
+.content img[src*="bypass-sandbox-blocked.png"] {
+  max-width: min(100%, 310px);
+}
+
+.content img[src*="ssh-tap-toast.png"] {
+  max-width: min(100%, 336px);
+}

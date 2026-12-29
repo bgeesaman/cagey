@@ -40,6 +40,19 @@
     {{- end -}}
   </li>
 
+  {{/* 1b. Root-level regular pages (e.g. Why cagey?) */}}
+  {{- $rootPages := where $home.RegularPages "Params.sidebar.exclude" "!=" true -}}
+  {{- range $rp := $rootPages.ByWeight -}}
+    {{- $rpActive := eq $pageURL $rp.RelPermalink -}}
+    {{- $rpTitle := partial "utils/title" $rp -}}
+    <li class="hx:flex hx:flex-col">
+      {{- template "cagey-sidebar-link" (dict "active" $rpActive "title" $rpTitle "link" $rp.RelPermalink) -}}
+      {{- if and $toc $rpActive (ne $rp.Params.toc false) -}}
+        {{- template "cagey-sidebar-toc" (dict "page" $rp) -}}
+      {{- end -}}
+    </li>
+  {{- end -}}
+
   {{/* 2. Non-clickable section headers + child pages */}}
   {{- $sections := where $home.Sections "Params.sidebar.exclude" "!=" true -}}
   {{- range $sec := $sections.ByWeight -}}
