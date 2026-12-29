@@ -25,16 +25,22 @@ cagey status [--json]
 ## Proxy Modes
 
 ```sh
-cagey mode                           # Print the current mode
-cagey mode fail-fast                 # Default: immediate 403 JSON on unlisted hosts
-cagey mode interactive-popup         # Prompt in cagey-ui on unlisted outbound hosts
-cagey mode lockdown                  # Block 100% of outbound network traffic
+cagey mode                                             # Print the global proxy mode
+cagey mode [active|lockdown]                           # Set the global proxy mode
+cagey mode --project [dir]                             # Print a project's mode (defaults to cwd)
+cagey mode --project [dir] [steady|learning|lockdown]  # Set a project's operating mode
 ```
 
-- **`fail-fast` (default)**: Unlisted outbound hosts immediately return a `403` JSON payload without interrupting you. Agents request access explicitly through `request_network_access` or `request_credential_binding`.
-- **`interactive-popup`**: Pauses unlisted HTTP/HTTPS requests and opens an approval prompt directly in `cagey-ui`.
-- **`lockdown`**: Blocks all outbound HTTP/HTTPS requests regardless of saved project rules.
-- **Permissive audit (5-minute window)**: Available only from the `cagey-ui` menu bar posture switcher (intentionally not exposed as a CLI command so an agent or script cannot flip it on). Logs unlisted traffic for 5 minutes and automatically reverts to `fail-fast`.
+**Global modes:**
+- **`active` (default)**: Enforces each project's operating mode.
+- **`lockdown`**: Blocks all outbound HTTP/HTTPS and SSH traffic and silences approval popups across every session.
+- **Bypass (1–120 minutes, GUI-only)**: Available only from `cagey-ui` (never via CLI so an agent or script cannot enable it). Allows and logs unlisted network/SSH traffic until the timer expires, while keeping Seatbelt filesystem boundaries and placeholder-credential checks enforced.
+
+**Per-project modes:**
+- **`steady` (default)**: Unlisted outbound hosts immediately return a `403` JSON payload without interrupting you. Agents request access explicitly through `request_network_access` or `request_credential_binding`.
+- **`learning`**: Pauses unlisted HTTP/HTTPS and SSH connections and opens an approval prompt directly in `cagey-ui`.
+- **`lockdown`**: Blocks all outbound HTTP/HTTPS and SSH traffic and auto-denies permission prompts for that repository (and any subfolders).
+- **Bypass (1–120 minutes, GUI-only)**: Temporarily allows and logs unlisted network/SSH traffic for just that repository, then reverts automatically.
 
 ## Project Permissions and Global Rules
 

@@ -290,33 +290,38 @@ public struct InspectorView: View {
                 HStack(spacing: 8) {
                     Menu {
                         Button {
-                            state.setMode("fail-fast")
+                            state.setGlobalMode("active")
                         } label: {
-                            Label("Fail-Fast (0 ms Structured 403)", systemImage: state.mode == "fail-fast" ? "checkmark" : "bolt.shield")
+                            Label("Active (Enforce Project Modes)", systemImage: state.globalMode == "active" ? "checkmark" : "bolt.shield")
                         }
                         Button {
-                            state.setMode("interactive-popup")
+                            state.setGlobalMode("lockdown")
                         } label: {
-                            Label("Interactive Popup (Ask on Unlisted)", systemImage: state.mode == "interactive-popup" ? "checkmark" : "checkmark.shield")
-                        }
-                        Button {
-                            state.setMode("lockdown")
-                        } label: {
-                            Label("Lockdown (Block All Outbound)", systemImage: state.mode == "lockdown" ? "checkmark" : "xmark.shield")
+                            Label("Lockdown (Block All)", systemImage: state.globalMode == "lockdown" ? "checkmark" : "xmark.shield")
                         }
                         Divider()
-                        Button {
-                            state.setMode("permissive-audit")
-                        } label: {
-                            Label("Permissive (5-min Audit)", systemImage: state.mode == "permissive-audit" ? "checkmark" : "clock.badge.exclamationmark")
+                        if state.globalMode == "bypass" {
+                            Button {
+                                state.setGlobalMode("active")
+                            } label: {
+                                Label("End Global Bypass Now", systemImage: "stop.circle")
+                            }
+                        }
+                        Menu("Bypass (Allow All)") {
+                            ForEach(AppState.bypassPresetMinutes, id: \.self) { mins in
+                                let suffix = (mins == state.bypassDefaultMinutes) ? " (Default)" : ""
+                                Button("\(mins) minutes\(suffix)") {
+                                    state.setGlobalBypass(minutes: mins)
+                                }
+                            }
                         }
                     } label: {
                         HStack(spacing: 5) {
-                            Image(systemName: postureSymbolName)
+                            Image(systemName: globalPostureSymbolName)
                                 .font(.system(size: 11.5))
-                                .foregroundStyle(AGTheme.blue)
-                            Text("Posture")
-                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(globalPostureColor)
+                            Text("Global: \(state.globalModeBadgeText)")
+                                .font(.system(size: 11, weight: .medium).monospacedDigit())
                                 .foregroundStyle(AGTheme.textSecondary)
                         }
                         .padding(.horizontal, 9)
@@ -326,7 +331,7 @@ public struct InspectorView: View {
                     }
                     .menuStyle(.borderlessButton)
                     .fixedSize()
-                    .help("Change outbound L7 firewall posture")
+                    .help("Change machine-wide proxy override (Active, Lockdown, or Bypass)")
 
                     Menu {
                         Picker("HTTP Method", selection: $methodFilter) {
@@ -409,12 +414,19 @@ public struct InspectorView: View {
         .background(AGTheme.toolbarBg)
     }
 
-    private var postureSymbolName: String {
-        switch state.mode {
+    private var globalPostureSymbolName: String {
+        switch state.globalMode {
         case "lockdown": return "xmark.shield.fill"
-        case "interactive-popup": return "checkmark.shield.fill"
-        case "permissive-audit": return "exclamationmark.shield"
+        case "bypass": return "exclamationmark.shield"
         default: return "bolt.shield.fill"
+        }
+    }
+
+    private var globalPostureColor: Color {
+        switch state.globalMode {
+        case "lockdown": return AGTheme.red
+        case "bypass": return AGTheme.yellow
+        default: return AGTheme.blue
         }
     }
 
@@ -425,10 +437,11 @@ public struct InspectorView: View {
         let listenerText = state.activeListeners
             .map { $0.replacingOccurrences(of: "proxy=", with: "") }
             .joined(separator: ", ")
+        let badge = "Global: \(state.globalModeBadgeText)"
         if listenerText.isEmpty {
-            return state.modeBadgeText
+            return badge
         }
-        return "\(state.modeBadgeText) • \(listenerText)"
+        return "\(badge) • \(listenerText)"
     }
 
     private func reloadFiltered() {
@@ -724,9 +737,57 @@ public struct InspectorView: View {
         }
     }
 
+    @ViewBuilder
+    private var sessionProjectHeaderBar: some View {
+        if let rawWS = activeSessionWorkspacePath {
+            let ws = AppState.cleanWorkspacePath(rawWS)
+            if !ws.isEmpty {
+                VStack(spacing: 0) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "folder.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(AGTheme.blue)
+
+                        Text((ws as NSString).lastPathComponent)
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(AGTheme.textPrimary)
+
+                        Text(MacFormat.tildePath(ws))
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(AGTheme.textMuted)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+
+                        Spacer()
+
+                        AGProjectModeMenu(state: state, workspacePath: ws)
+
+                        Button {
+                            state.focusedTrustWorkspacePath = ws
+                            streamMode = .projectTrust
+                        } label: {
+                            Text("Trust →")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(AGTheme.blue)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 12)
+                    .frame(height: 30)
+                    .background(AGTheme.inspectorBg)
+
+                    Rectangle()
+                        .fill(AGTheme.divider)
+                        .frame(height: 1)
+                }
+            }
+        }
+    }
+
     private var eventTablePane: some View {
         let rows = displayedRows
         return VStack(spacing: 0) {
+            sessionProjectHeaderBar
             exfiltrationBannerView
 
             if rows.isEmpty {

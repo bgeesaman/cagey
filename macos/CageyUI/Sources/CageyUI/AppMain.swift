@@ -36,9 +36,13 @@ public struct CageyPaths: Sendable {
 
 @MainActor
 public final class AppState: ObservableObject {
+    public static let bypassPresetMinutes: [Int] = [5, 15, 30, 60, 120]
+
     @Published public var ipcConnected: Bool = false
-    @Published public var mode: String = "fail-fast"
-    @Published public var permissiveExpiresAt: String? = nil
+    @Published public var globalMode: String = "active"
+    @Published public var globalBypassExpiresAt: String? = nil
+    @Published public var defaultProjectMode: String = "steady"
+    @Published public var bypassDefaultMinutes: Int = 5
     @Published public var activeListeners: [String] = []
     @Published public var pendingApproval: PendingApprovalModel? = nil
     @Published public var activeTaps: [HardwareTapEventModel] = []
@@ -77,21 +81,106 @@ public final class AppState: ObservableObject {
         self.sqliteReader = SQLiteReader(dbPath: paths.dbPath)
     }
 
-    public var modeBadgeText: String {
-        switch mode {
+    public static func cleanWorkspacePath(_ raw: String?) -> String {
+        guard let s = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else {
+            return ""
+        }
+        let std = (s as NSString).standardizingPath
+        if std.count > 1 && std.hasSuffix("/") {
+            return String(std.dropLast())
+        }
+        return std
+    }
+
+    public static func formatCountdown(_ isoString: String?) -> String? {
+        guard let exp = isoString, !exp.isEmpty,
+              let d = ISO8601DateFormatter.cageyFlexible(exp) else {
+            return nil
+        }
+        let rem = max(0, Int(d.timeIntervalSinceNow))
+        return String(format: "%d:%02d", rem / 60, rem % 60)
+    }
+
+    public var hasAnyActiveBypass: Bool {
+        if globalMode == "bypass" { return true }
+        return projects.contains { $0.resolvedProjectMode == "bypass" }
+    }
+
+    public var globalModeBadgeText: String {
+        switch globalMode {
         case "lockdown":
-            return "Lockdown (100% Blocked)"
-        case "interactive-popup":
-            return "Interactive Popup"
-        case "permissive-audit", "permissive":
-            if let exp = permissiveExpiresAt,
-               let d = ISO8601DateFormatter.cageyFlexible(exp) {
-                let rem = max(0, Int(d.timeIntervalSinceNow))
-                return String(format: "Permissive Audit (%d:%02d)", rem / 60, rem % 60)
+            return "Lockdown (Block All)"
+        case "bypass":
+            if let cd = Self.formatCountdown(globalBypassExpiresAt) {
+                return "Bypass (\(cd))"
             }
-            return "Permissive Audit"
+            return "Bypass"
         default:
-            return "Fail-Fast (0 ms 403)"
+            return "Active"
+        }
+    }
+
+    public var knownWorkspaces: [String] {
+        var seen: Set<String> = []
+        var list: [String] = []
+        for s in sessions {
+            let cp = Self.cleanWorkspacePath(s.workspacePath)
+            if !cp.isEmpty && !seen.contains(cp) {
+                seen.insert(cp)
+                list.append(cp)
+            }
+        }
+        for p in projects {
+            let cp = Self.cleanWorkspacePath(p.workspacePath)
+            if !cp.isEmpty && !seen.contains(cp) {
+                seen.insert(cp)
+                list.append(cp)
+            }
+        }
+        return list
+    }
+
+    public func projectModeStatus(for workspacePath: String) -> (mode: String, bypassExpiresAt: String?, lockedByParent: String?) {
+        let ws = Self.cleanWorkspacePath(workspacePath)
+        guard !ws.isEmpty else {
+            return (defaultProjectMode, nil, nil)
+        }
+        let ancestors = projects
+            .filter { p in
+                let ap = Self.cleanWorkspacePath(p.workspacePath)
+                return !ap.isEmpty && ap != ws && ws.hasPrefix(ap + "/")
+            }
+            .sorted { $0.workspacePath.count > $1.workspacePath.count }
+
+        for anc in ancestors {
+            if (anc.mode ?? "").lowercased() == "lockdown" || anc.resolvedProjectMode == "lockdown" {
+                return ("lockdown", nil, anc.workspacePath)
+            }
+        }
+        if let exact = projects.first(where: { Self.cleanWorkspacePath($0.workspacePath) == ws }) {
+            let m = exact.resolvedProjectMode
+            return (m, exact.bypassExpiresAt, nil)
+        }
+        if let nearest = ancestors.first {
+            return (nearest.resolvedProjectMode, nearest.bypassExpiresAt, nil)
+        }
+        return (defaultProjectMode, nil, nil)
+    }
+
+    public func projectModeBadgeText(for workspacePath: String) -> String {
+        let st = projectModeStatus(for: workspacePath)
+        switch st.mode {
+        case "learning":
+            return "Learning"
+        case "lockdown":
+            return "Lockdown"
+        case "bypass":
+            if let cd = Self.formatCountdown(st.bypassExpiresAt) {
+                return "Bypass (\(cd))"
+            }
+            return "Bypass"
+        default:
+            return "Steady"
         }
     }
 
@@ -121,8 +210,10 @@ public final class AppState: ObservableObject {
     public func handleInbound(_ msg: UIInboundMessage) {
         switch msg.type {
         case "state_snapshot":
-            if let m = msg.mode { self.mode = m }
-            self.permissiveExpiresAt = msg.permissiveExpiresAt
+            if let gm = msg.globalMode, !gm.isEmpty { self.globalMode = gm }
+            self.globalBypassExpiresAt = msg.globalBypassExpiresAt
+            if let dpm = msg.defaultProjectMode, !dpm.isEmpty { self.defaultProjectMode = dpm }
+            if let bdm = msg.bypassDefaultMinutes, bdm > 0 { self.bypassDefaultMinutes = min(120, max(1, bdm)) }
             if let ls = msg.activeListeners { self.activeListeners = ls }
             self.pendingApproval = msg.pendingApproval
             if let taps = msg.activeTaps {
@@ -195,8 +286,32 @@ public final class AppState: ObservableObject {
         }
     }
 
-    public func setMode(_ newMode: String) {
-        ipcClient?.send(UIOutboundCommand(type: "set_mode", mode: newMode))
+    public func setGlobalMode(_ newMode: String) {
+        ipcClient?.send(UIOutboundCommand(type: "set_global_mode", mode: newMode))
+    }
+
+    public func setGlobalBypass(minutes: Int) {
+        let clamped = min(120, max(1, minutes))
+        ipcClient?.send(UIOutboundCommand(type: "set_global_mode", mode: "bypass", bypassMinutes: clamped))
+    }
+
+    public func setProjectMode(workspacePath: String, mode: String) {
+        let ws = Self.cleanWorkspacePath(workspacePath)
+        guard !ws.isEmpty else { return }
+        ipcClient?.send(UIOutboundCommand(type: "set_project_mode", mode: mode, workspacePath: ws))
+    }
+
+    public func setProjectBypass(workspacePath: String, minutes: Int) {
+        let ws = Self.cleanWorkspacePath(workspacePath)
+        guard !ws.isEmpty else { return }
+        let clamped = min(120, max(1, minutes))
+        ipcClient?.send(UIOutboundCommand(type: "set_project_mode", mode: "bypass", bypassMinutes: clamped, workspacePath: ws))
+    }
+
+    public func endProjectBypass(workspacePath: String) {
+        let ws = Self.cleanWorkspacePath(workspacePath)
+        guard !ws.isEmpty else { return }
+        ipcClient?.send(UIOutboundCommand(type: "set_project_mode", mode: "end_bypass", workspacePath: ws))
     }
 
     public func resolvePending(action: String, customRule: CustomRulePayload?) {
@@ -295,12 +410,6 @@ public final class AppState: ObservableObject {
         case "harness": return 2
         default: return isEph ? 4 : 1
         }
-    }
-
-    private static func cleanWorkspacePath(_ raw: String?) -> String {
-        guard let s = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else { return "" }
-        let std = (s as NSString).standardizingPath
-        return (std.count > 1 && std.hasSuffix("/")) ? String(std.dropLast()) : std
     }
 
     private static func ruleMatchesRequest(_ rule: PolicyRulePayload, rq: RequestRow) -> Bool {
@@ -511,7 +620,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         pollTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self = self else { return }
-                if self.inspectorWindow?.isVisible == true || self.state.mode == "permissive-audit" {
+                if self.inspectorWindow?.isVisible == true || self.state.hasAnyActiveBypass {
                     self.state.refreshCurrentView()
                     self.rebuildMenu()
                 }
@@ -534,12 +643,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             } else if state.pendingApproval != nil {
                 symbolName = "bell.badge.fill"
             } else {
-                switch state.mode {
+                switch state.globalMode {
                 case "lockdown":
                     symbolName = "xmark.shield.fill"
-                case "interactive-popup":
-                    symbolName = "checkmark.shield.fill"
-                case "permissive-audit":
+                case "bypass":
                     symbolName = "exclamationmark.shield"
                 default:
                     symbolName = "bolt.shield.fill"
@@ -554,7 +661,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let menu = NSMenu()
         let hdrText = state.ipcConnected
-            ? "cagey: \(state.modeBadgeText)"
+            ? "cagey: Global \(state.globalModeBadgeText)"
             : "cagey: Daemon Offline"
         let hdrItem = NSMenuItem(title: hdrText, action: nil, keyEquivalent: "")
         hdrItem.isEnabled = false
@@ -574,10 +681,91 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
         menu.addItem(.separator())
 
-        addModeItem(to: menu, title: "Fail-Fast (0 ms Structured 403)", modeValue: "fail-fast", current: state.mode == "fail-fast")
-        addModeItem(to: menu, title: "Interactive Popup (Ask on Unlisted)", modeValue: "interactive-popup", current: state.mode == "interactive-popup")
-        addModeItem(to: menu, title: "Lockdown Kill-Switch (Block All)", modeValue: "lockdown", current: state.mode == "lockdown")
-        addModeItem(to: menu, title: "Permissive 5-min Audit-Only", modeValue: "permissive-audit", current: state.mode == "permissive-audit")
+        let globalHdr = NSMenuItem(title: "Global Proxy", action: nil, keyEquivalent: "")
+        globalHdr.isEnabled = false
+        menu.addItem(globalHdr)
+
+        addGlobalModeItem(to: menu, title: "Active (Enforce Project Modes)", modeValue: "active", current: state.globalMode == "active")
+        addGlobalModeItem(to: menu, title: "Lockdown (Block All)", modeValue: "lockdown", current: state.globalMode == "lockdown")
+
+        let globalBypassRoot = NSMenuItem(title: state.globalMode == "bypass" ? "Bypass (\(state.globalModeBadgeText))" : "Bypass (Allow All)", action: nil, keyEquivalent: "")
+        globalBypassRoot.state = state.globalMode == "bypass" ? .on : .off
+        let globalBypassMenu = NSMenu()
+        if state.globalMode == "bypass" {
+            let endItem = NSMenuItem(title: "End Global Bypass Now", action: #selector(selectGlobalModeItem(_:)), keyEquivalent: "")
+            endItem.target = self
+            endItem.representedObject = "active"
+            globalBypassMenu.addItem(endItem)
+            globalBypassMenu.addItem(.separator())
+        }
+        for mins in AppState.bypassPresetMinutes {
+            let suffix = (mins == state.bypassDefaultMinutes) ? " (Default)" : ""
+            let bi = NSMenuItem(title: "\(mins) minutes\(suffix)", action: #selector(selectGlobalBypassItem(_:)), keyEquivalent: "")
+            bi.target = self
+            bi.representedObject = mins
+            globalBypassMenu.addItem(bi)
+        }
+        globalBypassRoot.submenu = globalBypassMenu
+        menu.addItem(globalBypassRoot)
+
+        menu.addItem(.separator())
+
+        let projectsRoot = NSMenuItem(title: "Projects", action: nil, keyEquivalent: "")
+        let projectsMenu = NSMenu()
+        let workspaces = state.knownWorkspaces
+        if workspaces.isEmpty {
+            let emptyItem = NSMenuItem(title: "No Active Projects", action: nil, keyEquivalent: "")
+            emptyItem.isEnabled = false
+            projectsMenu.addItem(emptyItem)
+        } else {
+            for ws in workspaces {
+                let repoName = (ws as NSString).lastPathComponent
+                let badge = state.projectModeBadgeText(for: ws)
+                let st = state.projectModeStatus(for: ws)
+                let projRoot = NSMenuItem(title: "\(repoName) — \(badge)", action: nil, keyEquivalent: "")
+                let sub = NSMenu()
+
+                let pathHdr = NSMenuItem(title: MacFormat.tildePath(ws), action: nil, keyEquivalent: "")
+                pathHdr.isEnabled = false
+                sub.addItem(pathHdr)
+                if let lockedBy = st.lockedByParent {
+                    let lockNote = NSMenuItem(title: "Locked by parent \((lockedBy as NSString).lastPathComponent)", action: nil, keyEquivalent: "")
+                    lockNote.isEnabled = false
+                    sub.addItem(lockNote)
+                }
+                sub.addItem(.separator())
+
+                addProjectModeItem(to: sub, title: "Steady (Block Unlisted)", workspacePath: ws, modeValue: "steady", current: st.mode == "steady", enabled: st.lockedByParent == nil)
+                addProjectModeItem(to: sub, title: "Learning (Ask on Unlisted)", workspacePath: ws, modeValue: "learning", current: st.mode == "learning", enabled: st.lockedByParent == nil)
+                addProjectModeItem(to: sub, title: "Lockdown (Block Project)", workspacePath: ws, modeValue: "lockdown", current: st.mode == "lockdown", enabled: true)
+
+                let pBypassRoot = NSMenuItem(title: st.mode == "bypass" ? "Bypass (\(badge))" : "Bypass (Allow All)", action: nil, keyEquivalent: "")
+                pBypassRoot.state = st.mode == "bypass" ? .on : .off
+                pBypassRoot.isEnabled = (st.lockedByParent == nil)
+                let pBypassMenu = NSMenu()
+                if st.mode == "bypass" {
+                    let endP = NSMenuItem(title: "End Project Bypass Now", action: #selector(selectEndProjectBypassItem(_:)), keyEquivalent: "")
+                    endP.target = self
+                    endP.representedObject = ws
+                    pBypassMenu.addItem(endP)
+                    pBypassMenu.addItem(.separator())
+                }
+                for mins in AppState.bypassPresetMinutes {
+                    let suffix = (mins == state.bypassDefaultMinutes) ? " (Default)" : ""
+                    let pbi = NSMenuItem(title: "\(mins) minutes\(suffix)", action: #selector(selectProjectBypassItem(_:)), keyEquivalent: "")
+                    pbi.target = self
+                    pbi.representedObject = [ws, "\(mins)"]
+                    pBypassMenu.addItem(pbi)
+                }
+                pBypassRoot.submenu = pBypassMenu
+                sub.addItem(pBypassRoot)
+
+                projRoot.submenu = sub
+                projectsMenu.addItem(projRoot)
+            }
+        }
+        projectsRoot.submenu = projectsMenu
+        menu.addItem(projectsRoot)
 
         menu.addItem(.separator())
 
@@ -613,17 +801,47 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         item.menu = menu
     }
 
-    private func addModeItem(to menu: NSMenu, title: String, modeValue: String, current: Bool) {
-        let mi = NSMenuItem(title: title, action: #selector(selectModeItem(_:)), keyEquivalent: "")
+    private func addGlobalModeItem(to menu: NSMenu, title: String, modeValue: String, current: Bool) {
+        let mi = NSMenuItem(title: title, action: #selector(selectGlobalModeItem(_:)), keyEquivalent: "")
         mi.target = self
         mi.representedObject = modeValue
         mi.state = current ? .on : .off
         menu.addItem(mi)
     }
 
-    @objc private func selectModeItem(_ sender: NSMenuItem) {
+    @objc private func selectGlobalModeItem(_ sender: NSMenuItem) {
         guard let m = sender.representedObject as? String else { return }
-        state.setMode(m)
+        state.setGlobalMode(m)
+    }
+
+    @objc private func selectGlobalBypassItem(_ sender: NSMenuItem) {
+        guard let mins = sender.representedObject as? Int else { return }
+        state.setGlobalBypass(minutes: mins)
+    }
+
+    private func addProjectModeItem(to menu: NSMenu, title: String, workspacePath: String, modeValue: String, current: Bool, enabled: Bool) {
+        let mi = NSMenuItem(title: title, action: enabled ? #selector(selectProjectModeItem(_:)) : nil, keyEquivalent: "")
+        mi.target = enabled ? self : nil
+        mi.isEnabled = enabled
+        mi.representedObject = [workspacePath, modeValue]
+        mi.state = current ? .on : .off
+        menu.addItem(mi)
+    }
+
+    @objc private func selectProjectModeItem(_ sender: NSMenuItem) {
+        guard let pair = sender.representedObject as? [String], pair.count == 2 else { return }
+        state.setProjectMode(workspacePath: pair[0], mode: pair[1])
+    }
+
+    @objc private func selectProjectBypassItem(_ sender: NSMenuItem) {
+        guard let pair = sender.representedObject as? [String], pair.count == 2,
+              let mins = Int(pair[1]) else { return }
+        state.setProjectBypass(workspacePath: pair[0], minutes: mins)
+    }
+
+    @objc private func selectEndProjectBypassItem(_ sender: NSMenuItem) {
+        guard let ws = sender.representedObject as? String else { return }
+        state.endProjectBypass(workspacePath: ws)
     }
 
     @objc private func openInspectorTraffic() {
@@ -753,7 +971,7 @@ enum SelfTestRunner {
         let sema = DispatchSemaphore(value: 0)
         final class SnapshotBox: @unchecked Sendable {
             var received = false
-            var mode = ""
+            var globalMode = ""
             var projects: [ProjectProfileModel] = []
         }
         let box = SnapshotBox()
@@ -764,7 +982,7 @@ enum SelfTestRunner {
             onMessage: { msg in
                 if msg.type == "state_snapshot" {
                     box.received = true
-                    box.mode = msg.mode ?? ""
+                    box.globalMode = msg.globalMode ?? ""
                     box.projects = msg.projects ?? []
                     sema.signal()
                 }
@@ -839,7 +1057,7 @@ enum SelfTestRunner {
             _ = ProposalsView(proposals: state.proposals, onReview: { _, _ in })
         }
 
-        print("cagey-ui self-test passed (mode=\(box.mode), projects=\(box.projects.count))")
+        print("cagey-ui self-test passed (globalMode=\(box.globalMode), projects=\(box.projects.count))")
         return 0
     }
 
@@ -972,7 +1190,7 @@ enum SelfTestRunner {
             }
             guard cfd >= 0 else { return }
             let payload = """
-            {"type":"state_snapshot","mode":"fail-fast","activeListeners":["proxy=127.0.0.1:11111"],"pendingProposalCount":2,"recentBlockedCount":1,"projects":[{"version":1,"workspaceId":"cagey-ws-11223344","workspacePath":"/tmp/cagey-ws","networkRules":[{"id":"net-1","action":"allow","scope":{"type":"workspace","workspace":"/tmp/cagey-ws"},"match":{"host":"storage.googleapis.com","methods":["GET"],"path":"/**"}}],"filesystemMounts":[{"id":"mnt-1","path":"/Users/test/Library/Caches/go-build","mode":"read-write"}],"localhost":{"id":"lh-1","mode":"ephemeral-test"},"sshHosts":[{"id":"ssh-1","host":"github.com","port":22}],"dotenvPolicy":{"mode":"kernel-denied","directFiles":[]},"allowedMcpTools":[{"id":"mcp-1","entry":"github:get_issue"}],"credentialBindings":[{"id":"cred-1","provider":"gcloud","profile":"default","hosts":["storage.googleapis.com"]}],"hostCommands":[{"id":"hc-1","argvPrefix":["docker","ps"],"lifetime":"workspace"}]}]}
+            {"type":"state_snapshot","globalMode":"active","defaultProjectMode":"steady","bypassDefaultMinutes":5,"activeListeners":["proxy=127.0.0.1:11111"],"pendingProposalCount":2,"recentBlockedCount":1,"projects":[{"version":1,"workspaceId":"cagey-ws-11223344","workspacePath":"/tmp/cagey-ws","mode":"steady","effectiveMode":"steady","networkRules":[{"id":"net-1","action":"allow","scope":{"type":"workspace","workspace":"/tmp/cagey-ws"},"match":{"host":"storage.googleapis.com","methods":["GET"],"path":"/**"}}],"filesystemMounts":[{"id":"mnt-1","path":"/Users/test/Library/Caches/go-build","mode":"read-write"}],"localhost":{"id":"lh-1","mode":"ephemeral-test"},"sshHosts":[{"id":"ssh-1","host":"github.com","port":22}],"dotenvPolicy":{"mode":"kernel-denied","directFiles":[]},"allowedMcpTools":[{"id":"mcp-1","entry":"github:get_issue"}],"credentialBindings":[{"id":"cred-1","provider":"gcloud","profile":"default","hosts":["storage.googleapis.com"]}],"hostCommands":[{"id":"hc-1","argvPrefix":["docker","ps"],"lifetime":"workspace"}]}]}
             """.trimmingCharacters(in: .whitespacesAndNewlines) + "\n"
             payload.withCString { cstr in
                 _ = Darwin.write(cfd, cstr, strlen(cstr))
@@ -1006,6 +1224,14 @@ struct CageyUIMain {
             let outDir = CommandLine.arguments[idx + 1]
             let code = MainActor.assumeIsolated {
                 SnapshotHarness.run(outputDir: outDir)
+            }
+            Darwin.exit(code)
+        }
+        if let idx = CommandLine.arguments.firstIndex(of: "--render-docs-screenshots"),
+           idx + 1 < CommandLine.arguments.count {
+            let outDir = CommandLine.arguments[idx + 1]
+            let code = MainActor.assumeIsolated {
+                SnapshotHarness.runDocsScreenshots(outputDir: outDir)
             }
             Darwin.exit(code)
         }

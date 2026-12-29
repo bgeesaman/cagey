@@ -1,5 +1,112 @@
 import SwiftUI
 
+public struct AGProjectModeMenu: View {
+    @ObservedObject public var state: AppState
+    public let workspacePath: String
+
+    public init(state: AppState, workspacePath: String) {
+        self.state = state
+        self.workspacePath = workspacePath
+    }
+
+    private var status: (mode: String, bypassExpiresAt: String?, lockedByParent: String?) {
+        state.projectModeStatus(for: workspacePath)
+    }
+
+    private var symbolName: String {
+        switch status.mode {
+        case "learning": return "sparkles"
+        case "lockdown": return "xmark.shield.fill"
+        case "bypass": return "clock.badge.exclamationmark"
+        default: return "checkmark.shield.fill"
+        }
+    }
+
+    private var accentColor: Color {
+        switch status.mode {
+        case "learning": return AGTheme.cyan
+        case "lockdown": return AGTheme.red
+        case "bypass": return AGTheme.yellow
+        default: return AGTheme.mint
+        }
+    }
+
+    public var body: some View {
+        let st = status
+        let badge = state.projectModeBadgeText(for: workspacePath)
+
+        Menu {
+            if state.globalMode != "active" {
+                Text("Global override active: \(state.globalModeBadgeText)")
+                Divider()
+            }
+            if let lockedParent = st.lockedByParent {
+                Text("Locked by parent \((lockedParent as NSString).lastPathComponent)")
+                Divider()
+            }
+
+            Button {
+                state.setProjectMode(workspacePath: workspacePath, mode: "steady")
+            } label: {
+                Label("Steady (Block Unlisted)", systemImage: st.mode == "steady" ? "checkmark" : "checkmark.shield")
+            }
+            .disabled(st.lockedByParent != nil)
+
+            Button {
+                state.setProjectMode(workspacePath: workspacePath, mode: "learning")
+            } label: {
+                Label("Learning (Ask on Unlisted)", systemImage: st.mode == "learning" ? "checkmark" : "sparkles")
+            }
+            .disabled(st.lockedByParent != nil)
+
+            Button {
+                state.setProjectMode(workspacePath: workspacePath, mode: "lockdown")
+            } label: {
+                Label("Lockdown (Block Project)", systemImage: st.mode == "lockdown" ? "checkmark" : "xmark.shield")
+            }
+
+            Divider()
+
+            if st.mode == "bypass" {
+                Button {
+                    state.endProjectBypass(workspacePath: workspacePath)
+                } label: {
+                    Label("End Project Bypass Now", systemImage: "stop.circle")
+                }
+            }
+
+            Menu("Bypass (Allow All)") {
+                ForEach(AppState.bypassPresetMinutes, id: \.self) { mins in
+                    let suffix = (mins == state.bypassDefaultMinutes) ? " (Default)" : ""
+                    Button("\(mins) minutes\(suffix)") {
+                        state.setProjectBypass(workspacePath: workspacePath, minutes: mins)
+                    }
+                }
+            }
+            .disabled(st.lockedByParent != nil)
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: symbolName)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(accentColor)
+                Text(badge)
+                    .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                    .foregroundStyle(AGTheme.textPrimary)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundStyle(AGTheme.textMuted)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3.5)
+            .background(RoundedRectangle(cornerRadius: 5).fill(accentColor.opacity(0.12)))
+            .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(accentColor.opacity(0.32), lineWidth: 1))
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .help("Change operating mode for \((workspacePath as NSString).lastPathComponent)")
+    }
+}
+
 public struct TrustView: View {
     @ObservedObject public var state: AppState
     public let sessionWorkspacePath: String?
@@ -168,6 +275,8 @@ public struct TrustView: View {
 
             Spacer()
 
+            AGProjectModeMenu(state: state, workspacePath: profile.workspacePath)
+
             if sessionWorkspacePath == nil && availableWorkspaces.count > 1 {
                 Menu {
                     ForEach(availableWorkspaces, id: \.self) { ws in
@@ -223,11 +332,11 @@ public struct TrustView: View {
             number: "1",
             icon: "network",
             title: "L7 Network Rules",
-            subtitle: "Default 0 ms structured 403 fail-fast unless matched below",
+            subtitle: "Default 0 ms structured 403 in Steady mode unless matched below",
             count: rules.count
         ) {
             if rules.isEmpty {
-                emptyCategoryRow("Zero outbound hosts allowed (100% fail-fast 403).")
+                emptyCategoryRow("Zero outbound hosts allowed (blocked in Steady mode).")
             } else {
                 ForEach(Array(rules.enumerated()), id: \.element.id) { idx, r in
                     let isFocused = (state.focusedTrustGrantID == r.id)
@@ -663,7 +772,8 @@ public struct TrustView: View {
 
                             summaryKV("Profile ID", "\(profile.workspaceId).yaml", mono: true)
                             summaryKV("Earned Grants", "\(profile.totalGrantCount)")
-                            summaryKV("Network Posture", state.modeBadgeText)
+                            summaryKV("Project Mode", state.projectModeBadgeText(for: profile.workspacePath))
+                            summaryKV("Global Proxy", state.globalModeBadgeText)
                             if let updated = profile.updatedAt, !updated.isEmpty {
                                 summaryKV("Last Updated", MacFormat.relativeOrShortTimestamp(updated))
                             }

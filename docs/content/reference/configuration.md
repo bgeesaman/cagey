@@ -42,7 +42,10 @@ Created automatically at `~/.config/cagey/private/config.yaml` on first run:
 ```yaml
 port: 11111
 address: "127.0.0.1:11111"
-default_mode: "fail-fast"            # fail-fast | interactive-popup | lockdown
+default_project_mode: "steady"       # steady | learning | lockdown
+
+bypass:
+  default_minutes: 5                 # Default GUI bypass duration (1..120 minutes)
 
 approval:
   timeout_seconds: 25                # Seconds before an unanswered popup auto-denies
@@ -75,7 +78,7 @@ If your corporate network requires a custom upstream root certificate bundle whe
 
 Each workspace gets its own YAML file keyed by the folder name and the first 8 hex characters of the canonical path's SHA-256 hash (for example, `myapp-8e21a90c.yaml`).
 
-If you run an agent inside a subdirectory of a repository that already has a profile, `cagey` automatically merges any permissions granted to ancestor workspace directories. You can inspect or edit these grants through `cagey-ui` → **Project Trust**, `cagey trust`, or by editing the YAML directly (`cagey daemon` watches `projects/` and hot-reloads changes automatically).
+If you run an agent inside a subdirectory of a repository that already has a profile, `cagey` automatically merges any permissions granted to ancestor workspace directories. Each profile also stores that repository's operating `mode` (`steady`, `learning`, or `lockdown`); subdirectories inherit their nearest parent workspace's mode when unset, and a parent workspace in `lockdown` always takes precedence. You can inspect or edit these grants through `cagey-ui` → **Project Trust**, `cagey trust`, or by editing the YAML directly (`cagey daemon` watches `projects/` and hot-reloads changes automatically).
 
 ## Environment Variables
 

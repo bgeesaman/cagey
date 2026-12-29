@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/bgeesaman/cagey/internal/paths"
 	"github.com/bgeesaman/cagey/internal/trust"
 )
 
@@ -244,6 +246,11 @@ func (m *Manager) RequestGenericApprovalWithRule(ctx context.Context, req Prompt
 	if req.Kind == "" {
 		req.Kind = KindToolRequest
 	}
+	if m.trustEng != nil {
+		if locked, src := m.trustEng.IsLockedDown(req.WorkspacePath); locked {
+			return false, ActionDenyOnce, nil, src
+		}
+	}
 	f, _, err := m.joinOrCreateFlight(req)
 	if err != nil {
 		return false, ActionDenyOnce, nil, "prompt:shutdown"
@@ -270,7 +277,7 @@ func (m *Manager) RequestGenericApprovalWithRule(ctx context.Context, req Prompt
 	}
 }
 
-// RequestHTTPApproval handles `"interactive-popup"` L7 requests with singleflight coalescing on (sessionKey, host).
+// RequestHTTPApproval handles `"learning"` mode L7 requests with singleflight coalescing on (sessionKey, host).
 func (m *Manager) RequestHTTPApproval(ctx context.Context, req PromptRequest) trust.EvalDecision {
 	req.Kind = KindHTTPRequest
 	const maxRounds = 3
@@ -631,6 +638,69 @@ func (m *Manager) Resolve(requestID string, res Resolution, resolvedBy string) e
 		onReq(*nextSnap)
 	}
 	return nil
+}
+
+// DenyPendingForLockdown immediately denies and dismisses pending/queued approval flights in scope.
+// Pass workspacePath == "" for global lockdown, or a project directory for project lockdown (matching subfolders too).
+func (m *Manager) DenyPendingForLockdown(workspacePath string) {
+	canon := ""
+	promptSrc := "mode:global-lockdown"
+	resolvedBy := "global_lockdown"
+	if strings.TrimSpace(workspacePath) != "" {
+		canon = paths.RealPathClean(workspacePath)
+		promptSrc = "mode:project-lockdown"
+		resolvedBy = "project_lockdown"
+	}
+
+	matchesScope := func(reqWS string) bool {
+		if canon == "" {
+			return true
+		}
+		cleanReq := paths.RealPathClean(reqWS)
+		if cleanReq == "" {
+			return false
+		}
+		return cleanReq == canon || strings.HasPrefix(cleanReq, canon+string(filepath.Separator))
+	}
+
+	var dismissedIDs []string
+	var nextSnap *PendingSnapshot
+
+	m.mu.Lock()
+	var targets []*flight
+	if m.active != nil && matchesScope(m.active.req.WorkspacePath) {
+		targets = append(targets, m.active)
+	}
+	for _, q := range m.queue {
+		if matchesScope(q.req.WorkspacePath) {
+			targets = append(targets, q)
+		}
+	}
+	// Remove queued targets before finishing active so activateLocked doesn't promote a locked queued flight.
+	for _, f := range targets {
+		if f != m.active {
+			_ = m.finishFlightLocked(f, outcomeDeny, promptSrc)
+			dismissedIDs = append(dismissedIDs, f.id)
+		}
+	}
+	for _, f := range targets {
+		if f == m.active {
+			nextSnap = m.finishFlightLocked(f, outcomeDeny, promptSrc)
+			dismissedIDs = append(dismissedIDs, f.id)
+		}
+	}
+	onDismiss := m.cb.OnApprovalDismissed
+	onReq := m.cb.OnApprovalRequested
+	m.mu.Unlock()
+
+	if onDismiss != nil {
+		for _, id := range dismissedIDs {
+			onDismiss(id, resolvedBy)
+		}
+	}
+	if nextSnap != nil && onReq != nil {
+		onReq(*nextSnap)
+	}
 }
 
 func (m *Manager) finishFlightLocked(f *flight, kind outcomeKind, promptSrc string) *PendingSnapshot {

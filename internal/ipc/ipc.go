@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/bgeesaman/cagey/internal/approval"
+	"github.com/bgeesaman/cagey/internal/paths"
 	"github.com/bgeesaman/cagey/internal/store"
 	"github.com/bgeesaman/cagey/internal/trust"
 )
@@ -225,6 +226,7 @@ type HardwareTapEvent struct {
 
 type DaemonController interface {
 	ActiveListeners() []string
+	BypassDefaultMinutes() int
 	TrustEngine() *trust.Engine
 	ApprovalManager() *approval.Manager
 	Store() *store.Store
@@ -273,34 +275,37 @@ type AdminResponse struct {
 }
 
 type StatusSnapshot struct {
-	Running              bool                       `json:"running"`
-	PID                  int                        `json:"pid"`
-	Mode                 trust.Mode                 `json:"mode"`
-	PermissiveExpiresAt  string                     `json:"permissiveExpiresAt,omitempty"`
-	ActiveListeners      []string                   `json:"activeListeners"`
-	PersistentRuleCount  int                        `json:"persistentRuleCount"`
-	EphemeralRuleCount   int                        `json:"ephemeralRuleCount"`
-	ProjectCount         int                        `json:"projectCount"`
-	PendingApprovals     []approval.PendingSnapshot `json:"pendingApprovals"`
-	PendingProposalCount int                        `json:"pendingProposalCount"`
-	RecentBlockedCount   int                        `json:"recentBlockedCount"`
+	Running               bool                       `json:"running"`
+	PID                   int                        `json:"pid"`
+	GlobalMode            trust.GlobalMode           `json:"globalMode"`
+	GlobalBypassExpiresAt string                     `json:"globalBypassExpiresAt,omitempty"`
+	DefaultProjectMode    trust.ProjectMode          `json:"defaultProjectMode"`
+	BypassDefaultMinutes  int                        `json:"bypassDefaultMinutes"`
+	ActiveListeners       []string                   `json:"activeListeners"`
+	PersistentRuleCount   int                        `json:"persistentRuleCount"`
+	EphemeralRuleCount    int                        `json:"ephemeralRuleCount"`
+	ProjectCount          int                        `json:"projectCount"`
+	PendingApprovals      []approval.PendingSnapshot `json:"pendingApprovals"`
+	PendingProposalCount  int                        `json:"pendingProposalCount"`
+	RecentBlockedCount    int                        `json:"recentBlockedCount"`
 }
 
 type UIMessage struct {
-	Type            string       `json:"type"`
-	Mode            string       `json:"mode,omitempty"`
-	RequestID       string       `json:"requestId,omitempty"`
-	Action          string       `json:"action,omitempty"`
-	Rule            *trust.Rule  `json:"rule,omitempty"`
-	ProposalID      string       `json:"proposalId,omitempty"`
-	Approve         bool         `json:"approve,omitempty"`
-	SessionKey      string       `json:"sessionKey,omitempty"`
-	ConversationID  string       `json:"conversationId,omitempty"`
-	CustomLabel     string       `json:"customLabel,omitempty"`
-	RuleID          string       `json:"ruleId,omitempty"`
-	WorkspacePath   string       `json:"workspacePath,omitempty"`
-	GrantID         string       `json:"grantId,omitempty"`
-	Lifetime        string       `json:"lifetime,omitempty"`
+	Type            string                   `json:"type"`
+	Mode            string                   `json:"mode,omitempty"`
+	BypassMinutes   int                      `json:"bypassMinutes,omitempty"`
+	RequestID       string                   `json:"requestId,omitempty"`
+	Action          string                   `json:"action,omitempty"`
+	Rule            *trust.Rule              `json:"rule,omitempty"`
+	ProposalID      string                   `json:"proposalId,omitempty"`
+	Approve         bool                     `json:"approve,omitempty"`
+	SessionKey      string                   `json:"sessionKey,omitempty"`
+	ConversationID  string                   `json:"conversationId,omitempty"`
+	CustomLabel     string                   `json:"customLabel,omitempty"`
+	RuleID          string                   `json:"ruleId,omitempty"`
+	WorkspacePath   string                   `json:"workspacePath,omitempty"`
+	GrantID         string                   `json:"grantId,omitempty"`
+	Lifetime        string                   `json:"lifetime,omitempty"`
 	CredBinding     *trust.CredentialBinding `json:"credBinding,omitempty"`
 	DotenvGrant     *trust.DotenvFileGrant   `json:"dotenvGrant,omitempty"`
 }
@@ -495,11 +500,12 @@ func (s *Server) broadcastUI(msg any) {
 }
 
 func (s *Server) buildStatusSnapshot() StatusSnapshot {
-	mode, exp := s.ctrl.TrustEngine().CurrentMode()
+	gMode, exp := s.ctrl.TrustEngine().CurrentGlobalMode()
 	var expStr string
 	if exp != nil {
 		expStr = exp.UTC().Format(time.RFC3339Nano)
 	}
+	defProj := s.ctrl.TrustEngine().DefaultProjectMode()
 	pers, eph := s.ctrl.TrustEngine().ListRules()
 	projs := s.ctrl.TrustEngine().ListProjects()
 	pending := s.ctrl.ApprovalManager().ListPending()
@@ -509,17 +515,19 @@ func (s *Server) buildStatusSnapshot() StatusSnapshot {
 	blockedCnt := s.ctrl.Store().CountRecentBlocked(ctx, time.Now().Add(-1*time.Hour))
 
 	return StatusSnapshot{
-		Running:              true,
-		PID:                  os.Getpid(),
-		Mode:                 mode,
-		PermissiveExpiresAt:  expStr,
-		ActiveListeners:      s.ctrl.ActiveListeners(),
-		PersistentRuleCount:  len(pers),
-		EphemeralRuleCount:   len(eph),
-		ProjectCount:         len(projs),
-		PendingApprovals:     pending,
-		PendingProposalCount: propCnt,
-		RecentBlockedCount:   blockedCnt,
+		Running:               true,
+		PID:                   os.Getpid(),
+		GlobalMode:            gMode,
+		GlobalBypassExpiresAt: expStr,
+		DefaultProjectMode:    defProj,
+		BypassDefaultMinutes:  s.ctrl.BypassDefaultMinutes(),
+		ActiveListeners:       s.ctrl.ActiveListeners(),
+		PersistentRuleCount:   len(pers),
+		EphemeralRuleCount:    len(eph),
+		ProjectCount:          len(projs),
+		PendingApprovals:      pending,
+		PendingProposalCount:  propCnt,
+		RecentBlockedCount:    blockedCnt,
 	}
 }
 
@@ -545,17 +553,19 @@ func (s *Server) buildUIStateSnapshot() map[string]any {
 	s.uiMu.Unlock()
 
 	return map[string]any{
-		"type":                 "state_snapshot",
-		"mode":                 st.Mode,
-		"permissiveExpiresAt":  st.PermissiveExpiresAt,
-		"activeListeners":      st.ActiveListeners,
-		"pendingApproval":      active,
-		"pendingProposalCount": st.PendingProposalCount,
-		"recentBlockedCount":   st.RecentBlockedCount,
-		"persistentRules":      pers,
-		"ephemeralRules":       eph,
-		"projects":             projs,
-		"activeTaps":           taps,
+		"type":                  "state_snapshot",
+		"globalMode":            st.GlobalMode,
+		"globalBypassExpiresAt": st.GlobalBypassExpiresAt,
+		"defaultProjectMode":    st.DefaultProjectMode,
+		"bypassDefaultMinutes":  st.BypassDefaultMinutes,
+		"activeListeners":       st.ActiveListeners,
+		"pendingApproval":       active,
+		"pendingProposalCount":  st.PendingProposalCount,
+		"recentBlockedCount":    st.RecentBlockedCount,
+		"persistentRules":       pers,
+		"ephemeralRules":        eph,
+		"projects":              projs,
+		"activeTaps":            taps,
 	}
 }
 
@@ -620,32 +630,84 @@ func (s *Server) dispatchAdmin(req AdminRequest) AdminResponse {
 		return AdminResponse{OK: true, Data: out}
 
 	case "get_mode":
-		mode, exp := s.ctrl.TrustEngine().CurrentMode()
-		var expStr string
-		if exp != nil {
-			expStr = exp.UTC().Format(time.RFC3339Nano)
+		gMode, gExp := s.ctrl.TrustEngine().CurrentGlobalMode()
+		var gExpStr string
+		if gExp != nil {
+			gExpStr = gExp.UTC().Format(time.RFC3339Nano)
 		}
-		return AdminResponse{OK: true, Data: map[string]any{
-			"mode":                mode,
-			"permissiveExpiresAt": expStr,
-		}}
+		out := map[string]any{
+			"globalMode":            gMode,
+			"globalBypassExpiresAt": gExpStr,
+			"defaultProjectMode":    s.ctrl.TrustEngine().DefaultProjectMode(),
+			"bypassDefaultMinutes":  s.ctrl.BypassDefaultMinutes(),
+		}
+		if ws := strings.TrimSpace(req.WorkspacePath); ws != "" {
+			cleanWS := paths.RealPathClean(ws)
+			cfgPM, projEffPM, pExp := s.ctrl.TrustEngine().ProjectModeStatus(cleanWS)
+			fullEff, src, fullExp := s.ctrl.TrustEngine().EffectiveMode(cleanWS)
+			var pExpStr, fullExpStr string
+			if pExp != nil {
+				pExpStr = pExp.UTC().Format(time.RFC3339Nano)
+			}
+			if fullExp != nil {
+				fullExpStr = fullExp.UTC().Format(time.RFC3339Nano)
+			}
+			out["workspacePath"] = cleanWS
+			out["configuredProjectMode"] = cfgPM
+			out["projectMode"] = projEffPM
+			out["projectBypassExpiresAt"] = pExpStr
+			out["effectiveMode"] = fullEff
+			out["decisionSource"] = src
+			out["effectiveBypassExpiresAt"] = fullExpStr
+		}
+		return AdminResponse{OK: true, Data: out}
 
 	case "set_mode":
-		m, err := trust.ParseMode(req.Mode)
+		ws := strings.TrimSpace(req.WorkspacePath)
+		if ws == "" {
+			gm, err := trust.ParseGlobalMode(req.Mode)
+			if err != nil {
+				return AdminResponse{OK: false, Err: err.Error()}
+			}
+			if gm == trust.GlobalModeBypass {
+				return AdminResponse{
+					OK:  false,
+					Err: "security violation: bypass mode can only be activated from the native macOS GUI (ui.sock), never via admin.sock or CLI",
+				}
+			}
+			if err := s.ctrl.TrustEngine().SetGlobalMode(gm); err != nil {
+				return AdminResponse{OK: false, Err: err.Error()}
+			}
+			if gm == trust.GlobalModeLockdown {
+				s.ctrl.ApprovalManager().DenyPendingForLockdown("")
+			}
+			s.BroadcastStateSnapshot()
+			return AdminResponse{OK: true, Data: map[string]any{"globalMode": gm}}
+		}
+
+		pm, err := trust.ParseProjectMode(req.Mode)
 		if err != nil {
 			return AdminResponse{OK: false, Err: err.Error()}
 		}
-		if m == trust.ModePermissiveAudit {
+		if pm == trust.ProjectModeBypass {
 			return AdminResponse{
 				OK:  false,
-				Err: "security violation: permissive-audit mode can only be activated from the native macOS GUI (ui.sock), never via admin.sock or CLI",
+				Err: "security violation: bypass mode can only be activated from the native macOS GUI (ui.sock), never via admin.sock or CLI",
 			}
 		}
-		if err := s.ctrl.TrustEngine().SetMode(m); err != nil {
+		prof, err := s.ctrl.TrustEngine().SetProjectMode(ws, pm)
+		if err != nil {
 			return AdminResponse{OK: false, Err: err.Error()}
 		}
+		if pm == trust.ProjectModeLockdown {
+			s.ctrl.ApprovalManager().DenyPendingForLockdown(prof.WorkspacePath)
+		}
 		s.BroadcastStateSnapshot()
-		return AdminResponse{OK: true, Data: map[string]any{"mode": m}}
+		return AdminResponse{OK: true, Data: map[string]any{
+			"workspacePath":         prof.WorkspacePath,
+			"configuredProjectMode": prof.Mode,
+			"projectMode":           prof.EffectiveMode,
+		}}
 
 	case "list_pending":
 		return AdminResponse{OK: true, Data: s.ctrl.ApprovalManager().ListPending()}
@@ -1026,23 +1088,37 @@ func (s *Server) dispatchUICommand(client *uiConn, cmd UIMessage) {
 		}
 		s.BroadcastStateSnapshot()
 
-	case "set_mode":
-		modeStr := strings.ToLower(strings.TrimSpace(cmd.Mode))
-		if modeStr == "permissive_5m" || modeStr == "permissive" || modeStr == "permissive-audit" {
-			s.ctrl.TrustEngine().SetPermissive(5 * time.Minute)
-			s.BroadcastStateSnapshot()
+	case "set_mode", "set_global_mode":
+		if cmd.Type == "set_mode" && strings.TrimSpace(cmd.WorkspacePath) != "" {
+			s.handleUIProjectModeCommand(client, cmd)
 			return
 		}
-		m, err := trust.ParseMode(modeStr)
+		gm, err := trust.ParseGlobalMode(cmd.Mode)
 		if err != nil {
 			_ = client.send(map[string]any{"type": "error", "error": err.Error()})
 			return
 		}
-		if err := s.ctrl.TrustEngine().SetMode(m); err != nil {
+		if gm == trust.GlobalModeBypass {
+			mins := cmd.BypassMinutes
+			if mins <= 0 {
+				mins = s.ctrl.BypassDefaultMinutes()
+			}
+			mins = trust.ClampBypassMinutes(mins)
+			s.ctrl.TrustEngine().SetGlobalBypass(time.Duration(mins) * time.Minute)
+			s.BroadcastStateSnapshot()
+			return
+		}
+		if err := s.ctrl.TrustEngine().SetGlobalMode(gm); err != nil {
 			_ = client.send(map[string]any{"type": "error", "error": err.Error()})
 			return
 		}
+		if gm == trust.GlobalModeLockdown {
+			s.ctrl.ApprovalManager().DenyPendingForLockdown("")
+		}
 		s.BroadcastStateSnapshot()
+
+	case "set_project_mode":
+		s.handleUIProjectModeCommand(client, cmd)
 
 	case "review_proposal":
 		if err := s.ctrl.ApproveProposal(ctx, cmd.ProposalID, cmd.Approve); err != nil {
@@ -1152,6 +1228,47 @@ func (s *Server) dispatchUICommand(client *uiConn, cmd UIMessage) {
 	case "ping", "request_snapshot":
 		_ = client.send(s.buildUIStateSnapshot())
 	}
+}
+
+func (s *Server) handleUIProjectModeCommand(client *uiConn, cmd UIMessage) {
+	ws := strings.TrimSpace(cmd.WorkspacePath)
+	if ws == "" {
+		_ = client.send(map[string]any{"type": "error", "error": "workspacePath is required for project mode"})
+		return
+	}
+	rawMode := strings.ToLower(strings.TrimSpace(cmd.Mode))
+	if rawMode == "end_bypass" || rawMode == "clear_bypass" {
+		s.ctrl.TrustEngine().ClearProjectBypass(ws)
+		s.BroadcastStateSnapshot()
+		return
+	}
+	pm, err := trust.ParseProjectMode(rawMode)
+	if err != nil {
+		_ = client.send(map[string]any{"type": "error", "error": err.Error()})
+		return
+	}
+	if pm == trust.ProjectModeBypass {
+		mins := cmd.BypassMinutes
+		if mins <= 0 {
+			mins = s.ctrl.BypassDefaultMinutes()
+		}
+		mins = trust.ClampBypassMinutes(mins)
+		if _, err := s.ctrl.TrustEngine().SetProjectBypass(ws, time.Duration(mins)*time.Minute); err != nil {
+			_ = client.send(map[string]any{"type": "error", "error": err.Error()})
+			return
+		}
+		s.BroadcastStateSnapshot()
+		return
+	}
+	prof, err := s.ctrl.TrustEngine().SetProjectMode(ws, pm)
+	if err != nil {
+		_ = client.send(map[string]any{"type": "error", "error": err.Error()})
+		return
+	}
+	if pm == trust.ProjectModeLockdown {
+		s.ctrl.ApprovalManager().DenyPendingForLockdown(prof.WorkspacePath)
+	}
+	s.BroadcastStateSnapshot()
 }
 
 func CallAdmin(ctx context.Context, adminSockPath string, req AdminRequest) (AdminResponse, error) {

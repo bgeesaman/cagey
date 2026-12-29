@@ -86,7 +86,8 @@ Usage:
   cagey exec [--harness <h>] [--session <id>] [--tool-call-id <tid>] [--workspace <dir>] [--cwd <dir>] [-c <cmd> | -- <prog> [args...]]
   cagey ssh-proxy [--session <id>] [--harness <h>] <host> <port>
   cagey status [--json]
-  cagey mode [fail-fast|interactive-popup|lockdown] [--json]
+  cagey mode [active|lockdown] [--json]
+  cagey mode --project [dir] [steady|learning|lockdown] [--json]
   cagey trust [list|revoke|reset] [--workspace <dir>] [--json]
   cagey rules [list|add|remove] [flags]
   cagey sessions [list|label] [flags]
@@ -245,10 +246,10 @@ func cmdStatus(args []string) error {
 	_ = json.Unmarshal(raw, &st)
 	fmt.Printf("Status:            running (pid %d)\n", st.PID)
 	fmt.Printf("Home:              %s\n", layout.Root)
-	if st.PermissiveExpiresAt != "" {
-		fmt.Printf("Mode:              %s (expires %s)\n", st.Mode, st.PermissiveExpiresAt)
+	if st.GlobalBypassExpiresAt != "" {
+		fmt.Printf("Global mode:       %s (expires %s)\n", st.GlobalMode, st.GlobalBypassExpiresAt)
 	} else {
-		fmt.Printf("Mode:              %s\n", st.Mode)
+		fmt.Printf("Global mode:       %s (default project mode: %s)\n", st.GlobalMode, st.DefaultProjectMode)
 	}
 	fmt.Printf("Listeners:         %s\n", strings.Join(st.ActiveListeners, ", "))
 	fmt.Printf("Trusted projects:  %d\n", st.ProjectCount)
@@ -259,17 +260,58 @@ func cmdStatus(args []string) error {
 	return nil
 }
 
+func isProjectModeKeyword(s string) bool {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "steady", "learning", "lockdown", "bypass":
+		return true
+	default:
+		return false
+	}
+}
+
 func cmdMode(args []string) error {
 	asJSON := false
+	projectScope := false
+	projectDir := ""
 	var positional []string
-	for _, a := range args {
-		if a == "--json" || a == "-json" {
+
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "--json" || a == "-json":
 			asJSON = true
-		} else if strings.HasPrefix(a, "-") {
+		case a == "--project" || a == "-project" || a == "-p":
+			projectScope = true
+			if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") && !isProjectModeKeyword(args[i+1]) {
+				i++
+				projectDir = args[i]
+			}
+		case strings.HasPrefix(a, "--project="):
+			projectScope = true
+			projectDir = strings.TrimPrefix(a, "--project=")
+		case strings.HasPrefix(a, "-project="):
+			projectScope = true
+			projectDir = strings.TrimPrefix(a, "-project=")
+		case strings.HasPrefix(a, "-"):
 			return fmt.Errorf("unknown flag %q", a)
-		} else {
+		default:
 			positional = append(positional, a)
 		}
+	}
+
+	if projectScope && strings.TrimSpace(projectDir) == "" {
+		wd, err := os.Getwd()
+		if err != nil {
+			return fmt.Errorf("resolve working directory: %w", err)
+		}
+		projectDir = wd
+	}
+	if projectDir != "" {
+		projectDir = paths.RealPathClean(projectDir)
+	}
+
+	if len(positional) > 1 {
+		return fmt.Errorf("unexpected extra arguments %v", positional[1:])
 	}
 
 	layout, err := paths.Resolve()
@@ -280,7 +322,10 @@ func cmdMode(args []string) error {
 	defer cancel()
 
 	if len(positional) == 0 {
-		resp, err := ipc.CallAdmin(ctx, layout.AdminSockPath, ipc.AdminRequest{Type: "get_mode"})
+		resp, err := ipc.CallAdmin(ctx, layout.AdminSockPath, ipc.AdminRequest{
+			Type:          "get_mode",
+			WorkspacePath: projectDir,
+		})
 		if err != nil {
 			return fmt.Errorf("contact cagey daemon: %w", err)
 		}
@@ -291,7 +336,24 @@ func cmdMode(args []string) error {
 			return writeJSON(resp.Data)
 		}
 		if m, ok := resp.Data.(map[string]any); ok {
-			fmt.Println(m["mode"])
+			gm, _ := m["globalMode"].(string)
+			gExp, _ := m["globalBypassExpiresAt"].(string)
+			if !projectScope {
+				if gExp != "" {
+					fmt.Printf("%s (expires %s)\n", gm, gExp)
+				} else {
+					fmt.Println(gm)
+				}
+				return nil
+			}
+			pm, _ := m["projectMode"].(string)
+			eff, _ := m["effectiveMode"].(string)
+			pExp, _ := m["projectBypassExpiresAt"].(string)
+			if pExp != "" {
+				fmt.Printf("Project:   %s\nMode:      %s (expires %s)\nEffective: %s (global: %s)\n", projectDir, pm, pExp, eff, gm)
+			} else {
+				fmt.Printf("Project:   %s\nMode:      %s\nEffective: %s (global: %s)\n", projectDir, pm, eff, gm)
+			}
 			return nil
 		}
 		return writeJSON(resp.Data)
@@ -299,8 +361,9 @@ func cmdMode(args []string) error {
 
 	target := positional[0]
 	resp, err := ipc.CallAdmin(ctx, layout.AdminSockPath, ipc.AdminRequest{
-		Type: "set_mode",
-		Mode: target,
+		Type:          "set_mode",
+		WorkspacePath: projectDir,
+		Mode:          target,
 	})
 	if err != nil {
 		return fmt.Errorf("contact cagey daemon: %w", err)
@@ -311,7 +374,11 @@ func cmdMode(args []string) error {
 	if asJSON {
 		return writeJSON(resp.Data)
 	}
-	fmt.Printf("Mode set to %s\n", target)
+	if projectScope {
+		fmt.Printf("Project mode for %s set to %s\n", projectDir, target)
+	} else {
+		fmt.Printf("Global mode set to %s\n", target)
+	}
 	return nil
 }
 
@@ -506,6 +573,18 @@ func printTrustHuman(data any) error {
 
 func printSingleProject(p trust.ProjectProfile) {
 	fmt.Printf("Project: %s (%s)\n", p.WorkspacePath, p.WorkspaceID)
+	projMode := string(p.EffectiveMode)
+	if projMode == "" {
+		projMode = string(p.Mode)
+	}
+	if projMode == "" {
+		projMode = string(trust.ProjectModeSteady)
+	}
+	if p.BypassExpiresAt != "" {
+		fmt.Printf("  Operating mode:      %s (expires %s)\n", projMode, p.BypassExpiresAt)
+	} else {
+		fmt.Printf("  Operating mode:      %s\n", projMode)
+	}
 	fmt.Printf("  .env* policy:        %s (%d direct file overrides)\n", nonEmpty(p.DotenvPolicy.Mode, "kernel-denied"), len(p.DotenvPolicy.DirectFiles))
 	fmt.Printf("  L7 network rules:    %d\n", len(p.NetworkRules))
 	for _, r := range p.NetworkRules {
@@ -702,7 +781,7 @@ func cmdRules(args []string) error {
 
 func printRulesTable(persistent, ephemeral []trust.Rule) {
 	if len(persistent) == 0 && len(ephemeral) == 0 {
-		fmt.Println("No L7 rules configured (zero-trust default: fail-fast 403).")
+		fmt.Println("No global L7 rules configured (default project mode: steady 403).")
 		return
 	}
 	for _, r := range persistent {

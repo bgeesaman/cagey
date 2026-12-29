@@ -474,15 +474,15 @@ func (m *Manager) HandleSSHConnect(
 		sessionID = "default"
 	}
 
-	mode, _ := m.trustEng.CurrentMode()
-	if mode == trust.ModeLockdown {
-		m.recordSSHConnect(attr, host, port, "deny", "mode:lockdown", start)
+	effMode, effSrc, _ := m.trustEng.EffectiveMode(attr.WorkspacePath)
+	if effMode == trust.ProjectModeLockdown {
+		m.recordSSHConnect(attr, host, port, "deny", effSrc, start)
 		_, _ = io.WriteString(clientConn, "HTTP/1.1 403 Forbidden\r\nX-Blocked-By: cagey\r\nConnection: close\r\n\r\n")
 		return
 	}
 
-	approved := mode == trust.ModePermissiveAudit || m.trustEng.HasProjectSSHHost(attr.WorkspacePath, host, port)
-	if !approved && mode == trust.ModeInteractivePopup && m.approvalMgr != nil {
+	approved := effMode == trust.ProjectModeBypass || m.trustEng.HasProjectSSHHost(attr.WorkspacePath, host, port)
+	if !approved && effMode == trust.ProjectModeLearning && m.approvalMgr != nil {
 		dispName := ""
 		if m.store != nil {
 			dispName = m.store.GetSessionDisplayName(context.Background(), attr.SessionKey, sessionID)

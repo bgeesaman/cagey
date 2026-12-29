@@ -143,9 +143,9 @@ func New(opts Options) (*Daemon, error) {
 		}
 	}
 
-	defMode, err := trust.ParseMode(cfg.DefaultMode)
-	if err != nil {
-		defMode = trust.ModeFailFast
+	defMode, err := trust.ParseProjectMode(cfg.DefaultProjectMode)
+	if err != nil || defMode == trust.ProjectModeBypass {
+		defMode = trust.ProjectModeSteady
 	}
 
 	d := &Daemon{
@@ -164,8 +164,8 @@ func New(opts Options) (*Daemon, error) {
 	}
 
 	trustEng, err := trust.NewEngine(trust.EngineOptions{
-		Layout:      layout,
-		DefaultMode: defMode,
+		Layout:             layout,
+		DefaultProjectMode: defMode,
 		OnChange: func() {
 			if d.ipcSrv != nil {
 				d.ipcSrv.BroadcastStateSnapshot()
@@ -301,8 +301,6 @@ func (d *Daemon) maintenanceLoop() {
 	syncTicker := time.NewTicker(15 * time.Second)
 	defer syncTicker.Stop()
 
-	lastMode, _ := d.trustEng.CurrentMode()
-
 	for {
 		select {
 		case <-d.stopCh:
@@ -310,9 +308,7 @@ func (d *Daemon) maintenanceLoop() {
 		case <-pruneTicker.C:
 			_ = d.store.PruneOlderThan(context.Background(), d.cfg.Logging.RetentionDays)
 		case <-modeWatchTicker.C:
-			curMode, _ := d.trustEng.CurrentMode()
-			if curMode != lastMode {
-				lastMode = curMode
+			if d.trustEng.ExpireStaleBypasses() {
 				d.ipcSrv.BroadcastStateSnapshot()
 			}
 		case <-syncTicker.C:
@@ -356,6 +352,7 @@ func (d *Daemon) ApprovalManager() *approval.Manager { return d.approvalMgr }
 func (d *Daemon) ProxyServer() *proxy.Server         { return d.proxySrv }
 func (d *Daemon) IPCServer() *ipc.Server             { return d.ipcSrv }
 func (d *Daemon) ActiveListeners() []string          { return d.proxySrv.ActiveListeners() }
+func (d *Daemon) BypassDefaultMinutes() int          { return trust.ClampBypassMinutes(d.cfg.Bypass.DefaultMinutes) }
 
 // PrepareExec compiles or refreshes `convs/<session-id>/sandbox.sb`, prepares synthetic credentials
 // and filtered ssh-agent socket, and returns the execution configuration to `cagey exec`.
@@ -613,6 +610,9 @@ func (d *Daemon) ExecuteHostCommand(ctx context.Context, req ipc.ExecuteHostComm
 	cwd := paths.RealPathClean(req.Cwd)
 	if cwd == "" {
 		cwd = ws
+	}
+	if locked, src := d.trustEng.IsLockedDown(ws); locked {
+		return ipc.ExecuteHostCommandResponse{}, fmt.Errorf("request_host_command blocked by %s", src)
 	}
 
 	var grantID string

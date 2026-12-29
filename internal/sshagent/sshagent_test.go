@@ -161,8 +161,8 @@ func TestM2FilteredSSHAgentSSHSigTapJackAndSSHProxy(t *testing.T) {
 	defer st.Close()
 
 	trustEng, err := trust.NewEngine(trust.EngineOptions{
-		Layout:      layout,
-		DefaultMode: trust.ModeFailFast,
+		Layout:             layout,
+		DefaultProjectMode: trust.ProjectModeSteady,
 	})
 	if err != nil {
 		t.Fatal(err)

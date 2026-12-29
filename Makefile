@@ -1,4 +1,4 @@
-.PHONY: all build build-go build-ui test test-go test-ui lint install-local smoke docs-preview docs-build clean
+.PHONY: all build build-go build-ui test test-go test-ui lint install-local smoke docs-preview docs-build docs-screenshots clean
 
 PREFIX ?= $(shell if [ -w /opt/homebrew/bin ]; then echo /opt/homebrew; elif [ -w /usr/local/bin ]; then echo /usr/local; else echo "$(HOME)/.local"; fi)
 
@@ -44,6 +44,9 @@ docs-preview:
 
 docs-build:
 	hugo -s docs --gc --minify
+
+docs-screenshots: build-ui
+	./bin/cagey-ui --render-docs-screenshots docs/static/images/ui
 
 clean:
 	rm -rf bin macos/CageyUI/.build docs/public docs/resources

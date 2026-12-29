@@ -14,6 +14,10 @@ type ApprovalConfig struct {
 	TimeoutSeconds int `yaml:"timeout_seconds" json:"timeout_seconds"`
 }
 
+type BypassConfig struct {
+	DefaultMinutes int `yaml:"default_minutes" json:"default_minutes"`
+}
+
 type LoggingConfig struct {
 	MaxBodyBytes          int      `yaml:"max_body_bytes" json:"max_body_bytes"`
 	MaxFileWritePreviewKB int      `yaml:"max_file_write_preview_kb" json:"max_file_write_preview_kb"`
@@ -23,19 +27,23 @@ type LoggingConfig struct {
 }
 
 type Config struct {
-	Port           int            `yaml:"port,omitempty" json:"port,omitempty"`
-	Address        string         `yaml:"address" json:"address"`
-	DefaultMode    string         `yaml:"default_mode" json:"default_mode"`
-	Approval       ApprovalConfig `yaml:"approval" json:"approval"`
-	Logging        LoggingConfig  `yaml:"logging" json:"logging"`
-	UpstreamCAFile string         `yaml:"upstream_ca_file,omitempty" json:"upstream_ca_file,omitempty"`
+	Port               int            `yaml:"port,omitempty" json:"port,omitempty"`
+	Address            string         `yaml:"address" json:"address"`
+	DefaultProjectMode string         `yaml:"default_project_mode" json:"default_project_mode"`
+	Bypass             BypassConfig   `yaml:"bypass" json:"bypass"`
+	Approval           ApprovalConfig `yaml:"approval" json:"approval"`
+	Logging            LoggingConfig  `yaml:"logging" json:"logging"`
+	UpstreamCAFile     string         `yaml:"upstream_ca_file,omitempty" json:"upstream_ca_file,omitempty"`
 }
 
 func DefaultConfig() Config {
 	return Config{
-		Port:        11111,
-		Address:     "127.0.0.1:11111",
-		DefaultMode: "fail-fast",
+		Port:               11111,
+		Address:            "127.0.0.1:11111",
+		DefaultProjectMode: "steady",
+		Bypass: BypassConfig{
+			DefaultMinutes: 5,
+		},
 		Approval: ApprovalConfig{
 			TimeoutSeconds: 25,
 		},
@@ -80,8 +88,14 @@ func (c *Config) Normalize() {
 			c.Port = p
 		}
 	}
-	if strings.TrimSpace(c.DefaultMode) == "" {
-		c.DefaultMode = def.DefaultMode
+	if strings.TrimSpace(c.DefaultProjectMode) == "" {
+		c.DefaultProjectMode = def.DefaultProjectMode
+	}
+	if c.Bypass.DefaultMinutes <= 0 {
+		c.Bypass.DefaultMinutes = def.Bypass.DefaultMinutes
+	}
+	if c.Bypass.DefaultMinutes > 120 {
+		c.Bypass.DefaultMinutes = 120
 	}
 	if c.Approval.TimeoutSeconds <= 0 {
 		c.Approval.TimeoutSeconds = def.Approval.TimeoutSeconds
@@ -111,7 +125,10 @@ func (c *Config) Normalize() {
 
 const defaultConfigYAML = `port: 11111
 address: "127.0.0.1:11111"
-default_mode: "fail-fast"            # fail-fast | interactive-popup | lockdown (permissive-audit is GUI-only)
+default_project_mode: "steady"       # steady | learning | lockdown
+
+bypass:
+  default_minutes: 5                 # 1..120 minutes (activated via cagey-ui only)
 
 approval:
   timeout_seconds: 25

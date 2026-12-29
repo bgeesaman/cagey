@@ -24,15 +24,15 @@ func TestProjectTrustLifecycleAndIsolation(t *testing.T) {
 	}
 
 	eng, err := NewEngine(EngineOptions{
-		Layout:      layout,
-		DefaultMode: ModeFailFast,
+		Layout:             layout,
+		DefaultProjectMode: ProjectModeSteady,
 	})
 	if err != nil {
 		t.Fatalf("NewEngine: %v", err)
 	}
 	defer eng.Close()
 
-	// Default zero-trust fail-fast denies unlisted hosts
+	// Default steady mode denies unlisted hosts immediately
 	dec := eng.EvaluateL7(EvalInput{
 		Harness:   "agy",
 		Workspace: wsA,
@@ -41,8 +41,8 @@ func TestProjectTrustLifecycleAndIsolation(t *testing.T) {
 		Method:    "GET",
 		Path:      "/repos/foo/bar",
 	})
-	if dec.Action != ActionDeny || dec.DecisionSource != "mode:fail-fast" {
-		t.Fatalf("expected fail-fast deny, got %#v", dec)
+	if dec.Action != ActionDeny || dec.DecisionSource != "mode:steady" {
+		t.Fatalf("expected steady deny, got %#v", dec)
 	}
 
 	// Grant network rule to wsA -> wsA allowed across harnesses, wsB still denied!
@@ -165,7 +165,7 @@ func TestAdditiveCredentialBindingHostUnionAndEphemeralSessionGrants(t *testing.
 		}
 	}
 
-	eng, err := NewEngine(EngineOptions{Layout: layout, DefaultMode: ModeFailFast})
+	eng, err := NewEngine(EngineOptions{Layout: layout, DefaultProjectMode: ProjectModeSteady})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -231,5 +231,121 @@ func TestAdditiveCredentialBindingHostUnionAndEphemeralSessionGrants(t *testing.
 	projFileB, _, _ := layout.ProjectFilePath(wsB)
 	if _, err := os.Stat(projFileB); !os.IsNotExist(err) {
 		t.Fatalf("ephemeral session grant must NOT write %s to disk", projFileB)
+	}
+}
+
+func TestGlobalAndProjectModesPrecedenceAndInheritance(t *testing.T) {
+	tmp := t.TempDir()
+	layout, err := paths.NewLayout(filepath.Join(tmp, "cagey-home"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	monorepo := filepath.Join(tmp, "acme")
+	subA := filepath.Join(monorepo, "service-a")
+	subB := filepath.Join(monorepo, "service-b")
+	otherRepo := filepath.Join(tmp, "other")
+	for _, d := range []string{monorepo, subA, subB, otherRepo} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	eng, err := NewEngine(EngineOptions{
+		Layout:             layout,
+		DefaultProjectMode: ProjectModeSteady,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	if gm, _ := eng.CurrentGlobalMode(); gm != GlobalModeActive {
+		t.Fatalf("expected global active at boot, got %s", gm)
+	}
+
+	// 1. Put monorepo in learning; subA (unset) inherits learning while otherRepo stays steady.
+	if _, err := eng.SetProjectMode(monorepo, ProjectModeLearning); err != nil {
+		t.Fatalf("SetProjectMode learning: %v", err)
+	}
+	decSubA := eng.EvaluateL7(EvalInput{Workspace: subA, Host: "registry.npmjs.org", Port: 443, Method: "GET", Path: "/pkg"})
+	if decSubA.Action != ActionAsk || decSubA.Mode != ProjectModeLearning {
+		t.Fatalf("expected subA to inherit learning ask, got %#v", decSubA)
+	}
+	decOther := eng.EvaluateL7(EvalInput{Workspace: otherRepo, Host: "registry.npmjs.org", Port: 443, Method: "GET", Path: "/pkg"})
+	if decOther.Action != ActionDeny || decOther.DecisionSource != "mode:steady" {
+		t.Fatalf("expected otherRepo to stay steady deny, got %#v", decOther)
+	}
+
+	// 2. subB explicitly overrides parent learning with steady.
+	if _, err := eng.SetProjectMode(subB, ProjectModeSteady); err != nil {
+		t.Fatalf("SetProjectMode subB steady: %v", err)
+	}
+	decSubB := eng.EvaluateL7(EvalInput{Workspace: subB, Host: "registry.npmjs.org", Port: 443, Method: "GET", Path: "/pkg"})
+	if decSubB.Action != ActionDeny || decSubB.DecisionSource != "mode:steady" {
+		t.Fatalf("expected subB explicit steady to win over parent learning, got %#v", decSubB)
+	}
+
+	// 3. Parent lockdown always wins over subfolders (even subB which had explicit steady), and blocks relaxing subB.
+	if _, err := eng.AddProjectNetworkRule(subB, Rule{Action: ActionAllow, Match: RuleMatch{Host: "api.github.com"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.SetProjectMode(monorepo, ProjectModeLockdown); err != nil {
+		t.Fatalf("SetProjectMode monorepo lockdown: %v", err)
+	}
+	decLocked := eng.EvaluateL7(EvalInput{Workspace: subB, Host: "api.github.com", Port: 443, Method: "GET", Path: "/"})
+	if decLocked.Action != ActionDeny || decLocked.DecisionSource != "mode:project-lockdown" {
+		t.Fatalf("expected parent lockdown to block approved rule in subB, got %#v", decLocked)
+	}
+	if locked, src := eng.IsLockedDown(subA); !locked || src != "mode:project-lockdown" {
+		t.Fatalf("expected IsLockedDown(subA)=true, got %v %q", locked, src)
+	}
+	if _, err := eng.SetProjectMode(subB, ProjectModeLearning); err == nil {
+		t.Fatalf("expected error unlocking subfolder while parent is in lockdown")
+	}
+	if _, err := eng.SetProjectBypass(subB, 0); err == nil {
+		t.Fatalf("expected error bypassing subfolder while parent is in lockdown")
+	}
+
+	// 4. Per-project bypass allows unlisted traffic for otherRepo only and never persists to YAML.
+	if _, err := eng.SetProjectBypass(otherRepo, 0); err != nil {
+		t.Fatalf("SetProjectBypass: %v", err)
+	}
+	decBypassOther := eng.EvaluateL7(EvalInput{Workspace: otherRepo, Host: "example.org", Port: 443, Method: "GET", Path: "/"})
+	if decBypassOther.Action != ActionAllow || decBypassOther.DecisionSource != "mode:project-bypass" {
+		t.Fatalf("expected project bypass allow on otherRepo, got %#v", decBypassOther)
+	}
+	// Monorepo is still locked down!
+	if locked, _ := eng.IsLockedDown(monorepo); !locked {
+		t.Fatalf("expected monorepo to remain locked down while otherRepo is bypassed")
+	}
+
+	// 5. Global bypass overrides project lockdown; Global lockdown overrides project bypass.
+	eng.SetGlobalBypass(0)
+	decGlobalBypass := eng.EvaluateL7(EvalInput{Workspace: monorepo, Host: "example.org", Port: 443, Method: "GET", Path: "/"})
+	if decGlobalBypass.Action != ActionAllow || decGlobalBypass.DecisionSource != "mode:global-bypass" {
+		t.Fatalf("expected global bypass to override project lockdown, got %#v", decGlobalBypass)
+	}
+	if err := eng.SetGlobalMode(GlobalModeLockdown); err != nil {
+		t.Fatalf("SetGlobalMode lockdown: %v", err)
+	}
+	decGlobalLock := eng.EvaluateL7(EvalInput{Workspace: otherRepo, Host: "example.org", Port: 443, Method: "GET", Path: "/"})
+	if decGlobalLock.Action != ActionDeny || decGlobalLock.DecisionSource != "mode:global-lockdown" {
+		t.Fatalf("expected global lockdown to override project bypass, got %#v", decGlobalLock)
+	}
+
+	// 6. Daemon restart: global resets to active, bypasses are gone, persisted project lockdown survives.
+	reloaded, err := NewEngine(EngineOptions{Layout: layout, DefaultProjectMode: ProjectModeSteady})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reloaded.Close()
+	if gm, _ := reloaded.CurrentGlobalMode(); gm != GlobalModeActive {
+		t.Fatalf("expected global active after restart, got %s", gm)
+	}
+	if _, effOther, _ := reloaded.ProjectModeStatus(otherRepo); effOther != ProjectModeSteady {
+		t.Fatalf("expected otherRepo bypass not to persist across restart, got %s", effOther)
+	}
+	if cfgMono, effMono, _ := reloaded.ProjectModeStatus(monorepo); cfgMono != ProjectModeLockdown || effMono != ProjectModeLockdown {
+		t.Fatalf("expected monorepo lockdown to persist across restart, got cfg=%s eff=%s", cfgMono, effMono)
 	}
 }

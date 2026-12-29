@@ -454,6 +454,9 @@ public struct ProjectProfileModel: Codable, Hashable, Sendable, Identifiable {
     public var version: Int?
     public var workspaceId: String
     public var workspacePath: String
+    public var mode: String?
+    public var effectiveMode: String?
+    public var bypassExpiresAt: String?
     public var updatedAt: String?
     public var networkRules: [PolicyRulePayload]?
     public var filesystemMounts: [MountGrantModel]?
@@ -465,6 +468,11 @@ public struct ProjectProfileModel: Codable, Hashable, Sendable, Identifiable {
     public var hostCommands: [HostCommandGrantModel]?
 
     public var id: String { workspaceId }
+
+    public var resolvedProjectMode: String {
+        let eff = (effectiveMode ?? mode ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return eff.isEmpty ? "steady" : eff
+    }
 
     public var totalGrantCount: Int {
         (networkRules?.count ?? 0)
@@ -481,6 +489,9 @@ public struct ProjectProfileModel: Codable, Hashable, Sendable, Identifiable {
         version: Int? = 1,
         workspaceId: String,
         workspacePath: String,
+        mode: String? = nil,
+        effectiveMode: String? = nil,
+        bypassExpiresAt: String? = nil,
         updatedAt: String? = nil,
         networkRules: [PolicyRulePayload]? = [],
         filesystemMounts: [MountGrantModel]? = [],
@@ -494,6 +505,9 @@ public struct ProjectProfileModel: Codable, Hashable, Sendable, Identifiable {
         self.version = version
         self.workspaceId = workspaceId
         self.workspacePath = workspacePath
+        self.mode = mode
+        self.effectiveMode = effectiveMode
+        self.bypassExpiresAt = bypassExpiresAt
         self.updatedAt = updatedAt
         self.networkRules = networkRules
         self.filesystemMounts = filesystemMounts
@@ -677,8 +691,10 @@ public struct HardwareTapEventModel: Codable, Hashable, Sendable, Identifiable {
 
 public struct UIInboundMessage: Codable, Sendable {
     public let type: String
-    public let mode: String?
-    public let permissiveExpiresAt: String?
+    public let globalMode: String?
+    public let globalBypassExpiresAt: String?
+    public let defaultProjectMode: String?
+    public let bypassDefaultMinutes: Int?
     public let activeListeners: [String]?
     public let pendingApproval: PendingApprovalModel?
     public let pendingProposalCount: Int?
@@ -761,6 +777,7 @@ public struct UIInboundMessage: Codable, Sendable {
 public struct UIOutboundCommand: Codable, Sendable {
     public var type: String
     public var mode: String?
+    public var bypassMinutes: Int?
     public var requestId: String?
     public var action: String?
     public var rule: CustomRulePayload?
@@ -779,6 +796,7 @@ public struct UIOutboundCommand: Codable, Sendable {
     public init(
         type: String,
         mode: String? = nil,
+        bypassMinutes: Int? = nil,
         requestId: String? = nil,
         action: String? = nil,
         rule: CustomRulePayload? = nil,
@@ -796,6 +814,7 @@ public struct UIOutboundCommand: Codable, Sendable {
     ) {
         self.type = type
         self.mode = mode
+        self.bypassMinutes = bypassMinutes
         self.requestId = requestId
         self.action = action
         self.rule = rule

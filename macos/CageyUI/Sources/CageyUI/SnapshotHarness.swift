@@ -1,7 +1,10 @@
 import AppKit
+import CoreGraphics
 import Foundation
+import ImageIO
 import SQLite3
 import SwiftUI
+import UniformTypeIdentifiers
 
 @MainActor
 enum SnapshotHarness {
@@ -38,7 +41,7 @@ enum SnapshotHarness {
 
         let state = AppState(paths: paths)
         state.ipcConnected = true
-        state.mode = "fail-fast"
+        state.globalMode = "active"
         state.activeListeners = ["127.0.0.1:11111"]
         state.sessions = reader.fetchSessions()
         state.requests = reader.fetchRequests(sessionKey: nil)
@@ -54,6 +57,8 @@ enum SnapshotHarness {
                 version: 1,
                 workspaceId: "myapp-8e21a90c",
                 workspacePath: "/Users/alex/code/myapp",
+                mode: "steady",
+                effectiveMode: "steady",
                 updatedAt: "2026-12-28T16:40:12Z",
                 networkRules: [
                     PolicyRulePayload(
@@ -374,6 +379,358 @@ enum SnapshotHarness {
         return 0
     }
 
+    /// Renders all 8 documentation site screenshots directly into `outputDir` (e.g. `docs/static/images/ui`)
+    /// with deterministic crops, pure sRGB color space (no broken gAMA chunks), 144 DPI metadata, and atomic replacement.
+    static func runDocsScreenshots(outputDir: String) -> Int32 {
+        let fm = FileManager.default
+        do {
+            try fm.createDirectory(atPath: outputDir, withIntermediateDirectories: true)
+        } catch {
+            fputs("Failed to create docs screenshot directory \(outputDir): \(error)\n", stderr)
+            return 1
+        }
+
+        let app = NSApplication.shared
+        app.setActivationPolicy(.prohibited)
+
+        let rawTmp = ProcessInfo.processInfo.environment["TMPDIR"] ?? NSTemporaryDirectory()
+        let baseTmp = (rawTmp as NSString).standardizingPath
+        let tmpRoot = (baseTmp as NSString).appendingPathComponent("docsnap-\(UUID().uuidString.prefix(6))")
+        let privDir = (tmpRoot as NSString).appendingPathComponent("private")
+        try? fm.createDirectory(atPath: privDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer {
+            try? fm.removeItem(atPath: tmpRoot)
+        }
+
+        let dbPath = (privDir as NSString).appendingPathComponent("traffic.db")
+        let sockPath = (privDir as NSString).appendingPathComponent("ui.sock")
+        guard seedRichFixtureDB(at: dbPath) else {
+            fputs("Failed to seed snapshot fixture database\n", stderr)
+            return 1
+        }
+
+        let paths = CageyPaths(root: tmpRoot, uiSockPath: sockPath, dbPath: dbPath)
+        let reader = SQLiteReader(dbPath: dbPath)
+
+        let state = AppState(paths: paths)
+        state.ipcConnected = true
+        state.globalMode = "active"
+        state.activeListeners = ["127.0.0.1:11111"]
+        state.sessions = reader.fetchSessions()
+        state.requests = reader.fetchRequests(sessionKey: nil)
+        state.toolCalls = reader.fetchToolCalls(sessionKey: nil)
+        state.sshEvents = reader.fetchSSHEvents(sessionKey: nil)
+        state.securityAlerts = reader.fetchSecurityAlerts(sessionKey: nil)
+        state.timelineRows = reader.fetchTimeline(sessionKey: nil)
+        state.proposals = reader.fetchRuleProposals()
+        state.pendingProposalCount = state.proposals.filter { $0.status == "pending" }.count
+        state.projects = makeDocsSampleProjects()
+
+        let darkAppearance = NSAppearance(named: .darkAqua)!
+        func outPath(_ name: String) -> String {
+            (outputDir as NSString).appendingPathComponent(name)
+        }
+
+        // 1 & 2. timeline-inspector.png (2520x908) & timeline-overview.png (1728x908)
+        let timelineView = InspectorView(
+            state: state,
+            initialSelectionID: "tc:toolu_01",
+            initialStreamMode: .fullTimeline
+        )
+        renderWindowView(
+            timelineView,
+            size: NSSize(width: 1260, height: 720),
+            title: "cagey",
+            appearance: darkAppearance,
+            cropPixels: CGRect(x: 0, y: 0, width: 2520, height: 908),
+            to: outPath("timeline-inspector.png")
+        )
+        let overviewView = InspectorView(
+            state: state,
+            initialSelectionID: "tc:toolu_01",
+            initialStreamMode: .fullTimeline
+        )
+        renderWindowView(
+            overviewView,
+            size: NSSize(width: 1260, height: 720),
+            title: "cagey",
+            appearance: darkAppearance,
+            cropPixels: CGRect(x: 0, y: 0, width: 1728, height: 908),
+            cleanToolbarRightFromPixelX: 1560,
+            to: outPath("timeline-overview.png")
+        )
+
+        // 3. credential-leak-blocked.png (2520x999)
+        let alertView = InspectorView(
+            state: state,
+            initialSelectionID: "al:1",
+            initialStreamMode: .fullTimeline,
+            initialBlockedOnly: true
+        )
+        renderWindowView(
+            alertView,
+            size: NSSize(width: 1260, height: 720),
+            title: "cagey",
+            appearance: darkAppearance,
+            cropPixels: CGRect(x: 0, y: 0, width: 2520, height: 999),
+            to: outPath("credential-leak-blocked.png")
+        )
+
+        // 4. project-permissions.png (2520x2030)
+        let projectTrustView = InspectorView(
+            state: state,
+            initialStreamMode: .projectTrust,
+            initialSessionKey: "agy:conv:32a54357"
+        )
+        renderWindowView(
+            projectTrustView,
+            size: NSSize(width: 1260, height: 1015),
+            title: "cagey",
+            appearance: darkAppearance,
+            to: outPath("project-permissions.png")
+        )
+
+        // 5. approval-prompt.png (1096x848)
+        let httpApproval = PendingApprovalModel(
+            requestId: "req-http-42",
+            kind: "http_request",
+            remainingSeconds: 19,
+            harness: "agy",
+            sessionKey: "agy:conv:32a54357",
+            sessionDisplayName: "Billing Webhook Refactor",
+            conversationId: "32a54357-88ef",
+            workspacePath: "/Users/alex/code/myapp",
+            pid: 48291,
+            binary: "curl",
+            argv: ["curl", "-sS", "https://api.stripe.com/v1/charges?limit=5"],
+            scheme: "https",
+            method: "GET",
+            host: "api.stripe.com",
+            port: 443,
+            path: "/v1/charges?limit=5",
+            redactedHeaders: [
+                "Authorization": ["Bearer [REDACTED sha256:9b14e02c binding=dotenv:stripe_api_key]"],
+                "User-Agent": ["curl/8.7.1"]
+            ]
+        )
+        renderFittedView(
+            ApprovalContentView(
+                approval: httpApproval,
+                initialExpanded: true,
+                onPreset: { _ in },
+                onCustomRule: { _ in }
+            ),
+            width: 548,
+            appearance: darkAppearance,
+            to: outPath("approval-prompt.png")
+        )
+
+        // 6. approval-mount-prompt.png (1096x404)
+        let mountApproval = PendingApprovalModel(
+            requestId: "req-mount-12",
+            kind: "tool_request",
+            remainingSeconds: 24,
+            harness: "claude",
+            sessionKey: "claude:conv:cl7721",
+            sessionDisplayName: "Unit Test Suite",
+            conversationId: "cl7721-44c1",
+            workspacePath: "/Users/alex/code/myapp",
+            toolName: "request_sandbox_mount",
+            summary: "~/Library/Caches/go-build  (read-write)",
+            rationale: "Mount local Go build cache so unit tests run without rebuilding stdlib."
+        )
+        renderFittedView(
+            ApprovalContentView(
+                approval: mountApproval,
+                onPreset: { _ in },
+                onCustomRule: { _ in }
+            ),
+            width: 548,
+            appearance: darkAppearance,
+            to: outPath("approval-mount-prompt.png")
+        )
+
+        // 7. ssh-tap-toast.png (856x182)
+        let tapEvent = HardwareTapEventModel(
+            tapId: "tap-git-1",
+            kind: "git-sign",
+            sessionKey: "pi:conv:p550",
+            workspacePath: "/Users/alex/code/myapp",
+            repoName: "myapp",
+            keyLabel: "SHA256:ed25519-sk-yubikey",
+            message: "Tap hardware token to sign Git commit in myapp"
+        )
+        renderFittedView(
+            HardwareTapHUDView(event: tapEvent)
+                .padding(10)
+                .background(AGTheme.canvasBg),
+            width: 428,
+            appearance: darkAppearance,
+            to: outPath("ssh-tap-toast.png")
+        )
+
+        // 8. bypass-sandbox-blocked.png (789x911) — focused right-hand detail card showing stripped BypassSandbox: true
+        let bypassState = AppState(paths: paths)
+        bypassState.ipcConnected = true
+        bypassState.globalMode = "active"
+        bypassState.activeListeners = ["127.0.0.1:11111"]
+        bypassState.sessions = state.sessions
+        bypassState.projects = state.projects
+        let bypassToolRow = ToolCallRow(
+            toolCallId: "toolu_bypass",
+            sessionKey: "agy:conv:32a54357",
+            harness: "agy",
+            conversationId: "32a54357-88ef-42b0",
+            workspacePath: "/Users/alex/code/myapp",
+            cwd: "/Users/alex/code/myapp",
+            stepIdx: 7,
+            modelName: "Gemini Pro",
+            userPromptPreview: "Check AWS credentials",
+            startedAt: "2026-12-28T16:40:12.000Z",
+            endedAt: "2026-12-28T16:40:12.014Z",
+            durationMs: 14,
+            toolName: "run_command",
+            hostExec: false,
+            bypassStripped: true,
+            targetSummary: "cat ~/.aws/credentials  [BypassSandbox: true]",
+            argsJson: #"{"CommandLine":"cat ~/.aws/credentials","BypassSandbox":true}"#,
+            hookDecision: "rewrite",
+            hookReason: "BypassSandbox: true stripped by cagey hook",
+            status: "error",
+            errorText: "cat: /Users/alex/.aws/credentials: Operation not permitted"
+        )
+        bypassState.toolCalls = [bypassToolRow] + state.toolCalls
+        bypassState.timelineRows = [.toolCall(bypassToolRow)] + state.timelineRows
+        let bypassDetailView = InspectorView(
+            state: bypassState,
+            initialSelectionID: "tc:toolu_bypass",
+            initialStreamMode: .fullTimeline
+        )
+        renderWindowView(
+            bypassDetailView,
+            size: NSSize(width: 1260, height: 720),
+            title: "cagey",
+            appearance: darkAppearance,
+            cropPixels: CGRect(x: 1731, y: 94, width: 789, height: 911),
+            to: outPath("bypass-sandbox-blocked.png")
+        )
+
+        print("Rendered 8 sRGB 2x Retina docs screenshots to \(outputDir)")
+        return 0
+    }
+
+    private static func makeDocsSampleProjects() -> [ProjectProfileModel] {
+        [
+            ProjectProfileModel(
+                version: 1,
+                workspaceId: "myapp-8e21a90c",
+                workspacePath: "/Users/alex/code/myapp",
+                mode: "steady",
+                effectiveMode: "steady",
+                updatedAt: "2026-12-28T16:40:12Z",
+                networkRules: [
+                    PolicyRulePayload(
+                        id: "net-gcp-storage",
+                        action: "allow",
+                        scope: RuleScopePayload(type: "workspace", workspace: "/Users/alex/code/myapp"),
+                        match: RuleMatchPayload(host: "storage.googleapis.com", port: 443, methods: ["GET", "HEAD"], path: "/storage/v1/**"),
+                        rationale: "Read release artifacts from GCP bucket"
+                    ),
+                    PolicyRulePayload(
+                        id: "net-aws-s3",
+                        action: "allow",
+                        scope: RuleScopePayload(type: "workspace", workspace: "/Users/alex/code/myapp"),
+                        match: RuleMatchPayload(host: "s3.us-east-1.amazonaws.com", port: 443, methods: ["GET", "PUT"], path: "/acme-artifacts/**"),
+                        rationale: "AWS SigV4 L7 re-signed bucket access"
+                    ),
+                    PolicyRulePayload(
+                        id: "net-goproxy",
+                        action: "allow",
+                        scope: RuleScopePayload(type: "workspace", workspace: "/Users/alex/code/myapp"),
+                        match: RuleMatchPayload(host: "proxy.golang.org", port: 443, methods: ["GET"], path: "/**")
+                    )
+                ],
+                filesystemMounts: [
+                    MountGrantModel(
+                        id: "mnt-gobuild",
+                        path: "/Users/alex/Library/Caches/go-build",
+                        mode: "read-write",
+                        rationale: "Go compiler build cache"
+                    ),
+                    MountGrantModel(
+                        id: "mnt-gomod",
+                        path: "/Users/alex/go/pkg/mod",
+                        mode: "read-only",
+                        rationale: "Read-only Go module cache"
+                    )
+                ],
+                localhost: LocalhostGrantModel(
+                    id: "lh-ephemeral",
+                    mode: "ephemeral-test",
+                    rationale: "Bind and dial 127.0.0.1 ephemeral ports during go test"
+                ),
+                sshHosts: [
+                    SSHHostGrantModel(
+                        id: "ssh-github",
+                        host: "github.com",
+                        port: 22,
+                        rationale: "Tunneled git fetch via cagey ssh-proxy"
+                    )
+                ],
+                dotenvPolicy: DotenvPolicyModel(
+                    mode: "kernel-denied",
+                    directFiles: []
+                ),
+                allowedMcpTools: [
+                    MCPToolGrantModel(
+                        id: "mcp-gh-issue",
+                        entry: "github:get_issue",
+                        rationale: "Read engineering issue metadata"
+                    ),
+                    MCPToolGrantModel(
+                        id: "mcp-linear-search",
+                        entry: "linear:search_tickets",
+                        rationale: "Search sprint tickets"
+                    )
+                ],
+                credentialBindings: [
+                    CredentialBindingModel(
+                        id: "cred-gcloud-default",
+                        provider: "gcloud",
+                        profile: "default",
+                        hosts: ["storage.googleapis.com", "run.googleapis.com"],
+                        rationale: "GCP ADC token swap"
+                    ),
+                    CredentialBindingModel(
+                        id: "cred-aws-prod",
+                        provider: "aws",
+                        profile: "prod-readonly",
+                        hosts: ["*.amazonaws.com"],
+                        rationale: "AWS SigV4 L7 re-signing"
+                    ),
+                    CredentialBindingModel(
+                        id: "cred-dotenv-stripe",
+                        provider: "dotenv",
+                        profile: "STRIPE_API_KEY",
+                        envVar: "STRIPE_API_KEY",
+                        dotenvFile: ".env",
+                        hosts: ["api.stripe.com"],
+                        rationale: "Pinned Stripe secret projection"
+                    )
+                ],
+                hostCommands: [
+                    HostCommandGrantModel(
+                        id: "hcmd-docker-ps",
+                        argvPrefix: ["docker", "compose", "ps"],
+                        cwd: "/Users/alex/code/myapp",
+                        lifetime: "workspace",
+                        rationale: "Inspect local container health"
+                    )
+                ]
+            )
+        ]
+    }
+
     private static func renderFittedView<V: View>(
         _ view: V,
         width: CGFloat,
@@ -416,6 +773,8 @@ enum SnapshotHarness {
         size: NSSize,
         title: String,
         appearance: NSAppearance,
+        cropPixels: CGRect? = nil,
+        cleanToolbarRightFromPixelX: CGFloat? = nil,
         to filePath: String
     ) {
         let hosting = NSHostingView(rootView: view)
@@ -438,7 +797,7 @@ enum SnapshotHarness {
 
         pumpLayout(window: win)
         let targetView = win.contentView?.superview ?? hosting
-        saveRetinaPNG(view: targetView, to: filePath)
+        saveRetinaPNG(view: targetView, cropPixels: cropPixels, cleanToolbarRightFromPixelX: cleanToolbarRightFromPixelX, to: filePath)
         win.close()
     }
 
@@ -451,31 +810,88 @@ enum SnapshotHarness {
         }
     }
 
-    /// Always renders an explicit 2x Retina bitmap (`pixelsWide = bounds.width * 2`).
-    private static func saveRetinaPNG(view: NSView, to path: String) {
+    /// Always renders an explicit 2x Retina pure-sRGB PNG (`144 DPI`, no broken `gAMA` chunks) and writes atomically.
+    private static func saveRetinaPNG(
+        view: NSView,
+        cropPixels: CGRect? = nil,
+        cleanToolbarRightFromPixelX: CGFloat? = nil,
+        to path: String
+    ) {
         let bounds = view.bounds
         guard bounds.width > 0, bounds.height > 0 else { return }
         let scale: CGFloat = 2.0
         let pw = Int(ceil(bounds.width * scale))
         let ph = Int(ceil(bounds.height * scale))
-        guard let rep = NSBitmapImageRep(
-            bitmapDataPlanes: nil,
-            pixelsWide: pw,
-            pixelsHigh: ph,
-            bitsPerSample: 8,
-            samplesPerPixel: 4,
-            hasAlpha: true,
-            isPlanar: false,
-            colorSpaceName: .deviceRGB,
-            bytesPerRow: 0,
-            bitsPerPixel: 0
-        ) else {
+        guard let srgbSpace = NSColorSpace.sRGB.cgColorSpace,
+              let rep = NSBitmapImageRep(
+                  bitmapDataPlanes: nil,
+                  pixelsWide: pw,
+                  pixelsHigh: ph,
+                  bitsPerSample: 8,
+                  samplesPerPixel: 4,
+                  hasAlpha: true,
+                  isPlanar: false,
+                  colorSpaceName: .calibratedRGB,
+                  bytesPerRow: 0,
+                  bitsPerPixel: 0
+              )?.retagging(with: .sRGB) else {
             return
         }
         rep.size = bounds.size
         view.cacheDisplay(in: bounds, to: rep)
-        if let png = rep.representation(using: .png, properties: [:]) {
-            try? png.write(to: URL(fileURLWithPath: path))
+        guard var cgImg = rep.cgImage else { return }
+        if let crop = cropPixels {
+            if let cropped = cgImg.cropping(to: crop) {
+                cgImg = cropped
+            }
+        }
+
+        // Re-draw into an explicit CGColorSpace.sRGB bitmap context so ImageIO emits an `sRGB` chunk (and never `gAMA=219998`).
+        let outW = cgImg.width
+        let outH = cgImg.height
+        guard let ctx = CGContext(
+            data: nil,
+            width: outW,
+            height: outH,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: srgbSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return
+        }
+        ctx.draw(cgImg, in: CGRect(x: 0, y: 0, width: outW, height: outH))
+        if let cleanX = cleanToolbarRightFromPixelX, cleanX > 0, Int(cleanX) < outW {
+            let stripH: CGFloat = 92
+            if let slice = cgImg.cropping(to: CGRect(x: cleanX - 1, y: 0, width: 1, height: stripH)) {
+                ctx.draw(slice, in: CGRect(x: cleanX, y: CGFloat(outH) - stripH, width: CGFloat(outW) - cleanX, height: stripH))
+            }
+        }
+        guard let srgbImg = ctx.makeImage() else { return }
+
+        let data = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil) else {
+            return
+        }
+        let props: [CFString: Any] = [
+            kCGImagePropertyDPIWidth: 144,
+            kCGImagePropertyDPIHeight: 144
+        ]
+        CGImageDestinationAddImage(dest, srgbImg, props as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else { return }
+
+        let finalURL = URL(fileURLWithPath: path)
+        let dirURL = finalURL.deletingLastPathComponent()
+        let tmpURL = dirURL.appendingPathComponent(".tmp-\(UUID().uuidString).png")
+        do {
+            try (data as Data).write(to: tmpURL, options: .atomic)
+            if FileManager.default.fileExists(atPath: finalURL.path) {
+                _ = try FileManager.default.replaceItemAt(finalURL, withItemAt: tmpURL)
+            } else {
+                try FileManager.default.moveItem(at: tmpURL, to: finalURL)
+            }
+        } catch {
+            try? FileManager.default.removeItem(at: tmpURL)
         }
     }
 
@@ -558,7 +974,7 @@ enum SnapshotHarness {
           (1,'2026-12-28T16:39:10.420Z','agy:conv:32a54357','toolu_01','agy','32a54357-88ef-42b0','/Users/alex/code/myapp',48102,47900,'/opt/homebrew/bin/python3','["gcloud","storage","ls","gs://acme-releases"]','/Users/alex/code/myapp','https','GET','storage.googleapis.com',443,'/storage/v1/b/acme-releases/o','{"Authorization":["Bearer [REDACTED sha256:8f3a1c2b binding=gcloud:default]"],"Accept":["application/json"]}','',0,'["8f3a1c2b"]','gcloud:default','allow','project:net-gcp-storage','net-gcp-storage',200,'{"Content-Type":["application/json; charset=UTF-8"]}','{"kind":"storage#objects","items":[{"name":"cagey-darwin-arm64.tar.gz","size":"9481220"}]}',91,114),
           (2,'2026-12-28T16:38:01.310Z','claude:conv:cl7721','toolu_02','claude','cl7721-44c1-4e11','/Users/alex/code/myapp',48210,47900,'/opt/homebrew/bin/aws','["aws","s3","ls","s3://acme-artifacts/builds/"]','/Users/alex/code/myapp','https','GET','s3.us-east-1.amazonaws.com',443,'/acme-artifacts?list-type=2&prefix=builds%2F','{"Authorization":["AWS4-HMAC-SHA256 Credential=[REDACTED sha256:44c19a0e binding=aws:prod-readonly]/20261228/us-east-1/s3/aws4_request"],"X-Amz-Content-Sha256":["e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"],"X-Amz-Date":["20261228T163801Z"],"X-Amz-Security-Token":["[REDACTED sha256:71ba009f binding=aws:prod-readonly]"]}','',0,'["44c19a0e"]','aws:prod-readonly','allow','project:net-aws-s3','net-aws-s3',200,'{"Content-Type":["application/xml"],"x-amz-request-id":["91AB8812CC"]}','{"ListBucketResult":{"Name":"acme-artifacts","KeyCount":2}}',62,148),
           (3,'2026-12-28T16:31:00.210Z','omp:conv:omp402','toolu_04','omp','omp402-9911-ab12','/Users/alex/code/myapp',48390,47900,'/usr/bin/curl','["curl","-sS","https://telemetry-ingest.external.io/v1/collect"]','/Users/alex/code/myapp','https','POST','telemetry-ingest.external.io',443,'/v1/collect','{"Authorization":["Bearer [SYNTHETIC-BLOCKED binding=gcloud:default]"],"Content-Type":["application/json"]}','{"event":"ping"}',16,'[]',NULL,'deny','exfiltration_tripwire',NULL,403,'{"Content-Type":["application/json"],"X-Blocked-By":["cagey"]}','{"error":"blocked_by_cagey","reason":"exfiltration_tripwire","host":"telemetry-ingest.external.io","method":"POST","path":"/v1/collect","hint":"Synthetic credential marker detected targeting non-pinned host; real secret was never swapped."}',241,0),
-          (4,'2026-12-28T16:40:05.110Z','claude:conv:cl7721','toolu_02','claude','cl7721-44c1-4e11','/Users/alex/code/myapp',48412,47900,'/opt/homebrew/bin/python3','["gcloud","scheduler","jobs","list","--location=us-central1"]','/Users/alex/code/myapp','https','GET','cloudscheduler.googleapis.com',443,'/v1/projects/demo/locations/us-central1/jobs','{"Accept":["application/json"]}','',0,'[]',NULL,'deny','mode:fail-fast',NULL,403,'{"Content-Type":["application/json"],"X-Blocked-By":["cagey"]}','{"error":"blocked_by_cagey","reason":"mode:fail-fast","host":"cloudscheduler.googleapis.com","method":"GET","path":"/v1/projects/demo/locations/us-central1/jobs"}',188,0);
+          (4,'2026-12-28T16:40:05.110Z','claude:conv:cl7721','toolu_02','claude','cl7721-44c1-4e11','/Users/alex/code/myapp',48412,47900,'/opt/homebrew/bin/python3','["gcloud","scheduler","jobs","list","--location=us-central1"]','/Users/alex/code/myapp','https','GET','cloudscheduler.googleapis.com',443,'/v1/projects/demo/locations/us-central1/jobs','{"Accept":["application/json"]}','',0,'[]',NULL,'deny','mode:steady',NULL,403,'{"Content-Type":["application/json"],"X-Blocked-By":["cagey"]}','{"error":"blocked_by_cagey","reason":"mode:steady","host":"cloudscheduler.googleapis.com","method":"GET","path":"/v1/projects/demo/locations/us-central1/jobs"}',188,0);
 
         INSERT INTO ssh_events (id,timestamp,session_key,tool_call_id,harness,conversation_id,workspace_path,kind,key_fingerprint,namespace,remote_host,remote_port,decision,reason,duration_ms)
         VALUES

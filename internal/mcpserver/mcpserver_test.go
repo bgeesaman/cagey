@@ -13,6 +13,7 @@ import (
 	"github.com/bgeesaman/cagey/internal/approval"
 	"github.com/bgeesaman/cagey/internal/daemon"
 	"github.com/bgeesaman/cagey/internal/hook"
+	"github.com/bgeesaman/cagey/internal/ipc"
 	"github.com/bgeesaman/cagey/internal/paths"
 	"github.com/bgeesaman/cagey/internal/trust"
 )
@@ -316,6 +317,80 @@ func TestSplitMCPModesTwoStageTicketAndCodexUIApproval(t *testing.T) {
 	if len(d.TrustEngine().GetProjectProfile(ws).NetworkRules) != beforePropRules {
 		t.Fatalf("expected %d project rules after undoing proposal", beforePropRules)
 	}
+
+	// 5. Mode enforcement over admin.sock & ui.sock:
+	// - admin.sock rejects bypass for both global and project
+	for _, badReq := range []ipc.AdminRequest{
+		{Type: "set_mode", Mode: "bypass"},
+		{Type: "set_mode", WorkspacePath: ws, Mode: "bypass"},
+	} {
+		resp, err := ipc.CallAdmin(context.Background(), layout.AdminSockPath, badReq)
+		if err != nil || resp.OK {
+			t.Fatalf("expected admin.sock to reject bypass (%#v), got err=%v resp=%#v", badReq, err, resp)
+		}
+	}
+
+	// - admin.sock project lockdown auto-denies MCP request_* tools without queuing UI popups
+	lockResp, err := ipc.CallAdmin(context.Background(), layout.AdminSockPath, ipc.AdminRequest{
+		Type:          "set_mode",
+		WorkspacePath: ws,
+		Mode:          "lockdown",
+	})
+	if err != nil || !lockResp.OK {
+		t.Fatalf("set project lockdown failed: err=%v resp=%#v", err, lockResp)
+	}
+	lockedCall := runSingleJSONRPC(t, codexSrv, `{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"request_network_access","arguments":{"host":"api.stripe.com","methods":["GET"],"rationale":"should auto-deny in lockdown"}}}`)
+	if !strings.Contains(lockedCall, `\"denied_by_lockdown\"`) {
+		t.Fatalf("expected denied_by_lockdown response, got: %s", lockedCall)
+	}
+	if d.ApprovalManager().ActivePending() != nil {
+		t.Fatalf("expected zero pending UI prompts during lockdown")
+	}
+
+	// - Restore project to steady, then activate clamped 999 -> 120m bypass over ui.sock
+	if resp, err := ipc.CallAdmin(context.Background(), layout.AdminSockPath, ipc.AdminRequest{
+		Type:          "set_mode",
+		WorkspacePath: ws,
+		Mode:          "steady",
+	}); err != nil || !resp.OK {
+		t.Fatalf("restore project steady failed: err=%v resp=%#v", err, resp)
+	}
+	uiConn, err := ipc.DialUnixSocket(context.Background(), layout.UISockPath)
+	if err != nil {
+		t.Fatalf("dial ui.sock: %v", err)
+	}
+	defer uiConn.Close()
+	_, _ = uiConn.Write([]byte(`{"type":"set_project_mode","workspacePath":` + mustJSONString(ws) + `,"mode":"bypass","bypassMinutes":999}` + "\n"))
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		_, eff, exp := d.TrustEngine().ProjectModeStatus(ws)
+		if eff == trust.ProjectModeBypass && exp != nil {
+			rem := time.Until(*exp)
+			if rem < 118*time.Minute || rem > 121*time.Minute {
+				t.Fatalf("expected bypass clamped to 120m, got remaining %v", rem)
+			}
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if _, eff, _ := d.TrustEngine().ProjectModeStatus(ws); eff != trust.ProjectModeBypass {
+		t.Fatalf("expected project bypass active via ui.sock, got %s", eff)
+	}
+	_, _ = uiConn.Write([]byte(`{"type":"set_project_mode","workspacePath":` + mustJSONString(ws) + `,"mode":"end_bypass"}` + "\n"))
+	for time.Now().Before(time.Now().Add(2 * time.Second)) {
+		if _, eff, _ := d.TrustEngine().ProjectModeStatus(ws); eff == trust.ProjectModeSteady {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if _, eff, _ := d.TrustEngine().ProjectModeStatus(ws); eff != trust.ProjectModeSteady {
+		t.Fatalf("expected project end_bypass to revert to steady, got %s", eff)
+	}
+}
+
+func mustJSONString(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
 }
 
 func runSingleJSONRPC(t *testing.T, srv *Server, line string) string {

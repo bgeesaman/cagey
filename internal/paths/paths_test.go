@@ -42,7 +42,7 @@ func TestLayoutIsolationAndPermissions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadConfig: %v", err)
 	}
-	if cfg.Address != "127.0.0.1:11111" || cfg.DefaultMode != "fail-fast" {
+	if cfg.Address != "127.0.0.1:11111" || cfg.DefaultProjectMode != "steady" || cfg.Bypass.DefaultMinutes != 5 {
 		t.Fatalf("unexpected default config: %#v", cfg)
 	}
 

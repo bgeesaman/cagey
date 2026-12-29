@@ -49,7 +49,7 @@ Inside Seatbelt, direct external TCP and UDP sockets are denied. Processes can o
 
 `cagey exec` sets `HTTP_PROXY`, `HTTPS_PROXY`, `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `CURL_CA_BUNDLE`, and `REQUESTS_CA_BUNDLE` automatically so standard CLIs and SDKs route through the local proxy without extra setup.
 
-In the default `fail-fast` mode, any request to a host, HTTP method, or URL path that hasn't been approved for the current project immediately gets a structured JSON `403` response from the proxy without dialing upstream. You can inspect every tool call, network request, matched rule, and blocked call in `cagey-ui`:
+In the default `steady` project mode, any request to a host, HTTP method, or URL path that hasn't been approved for the current project immediately gets a structured JSON `403` response from the proxy without dialing upstream. You can switch an individual project into `learning` mode (to prompt directly on unlisted connections), `lockdown`, or a temporary `bypass` without changing how your other repositories behave, and inspect every tool call, network request, matched rule, and blocked call in `cagey-ui`:
 
 ![Timeline view in cagey-ui](/images/ui/timeline-inspector.png)
 

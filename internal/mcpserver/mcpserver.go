@@ -336,6 +336,15 @@ func (s *Server) CallCodingRequestTool(
 		}, true, nil
 	}
 
+	if locked, lockSrc := s.checkLockdown(ctx, ws); locked {
+		return map[string]any{
+			"status": "denied_by_lockdown",
+			"tool":   lower,
+			"reason": lockSrc,
+			"note":   "Lockdown mode is active; outbound access and permission prompts are blocked.",
+		}, true, nil
+	}
+
 	argsHash := hook.CanonicalRequestArgsHash(lower, args)
 
 	// Special path for `request_host_command`: executes once on host inside daemon
@@ -774,6 +783,27 @@ func (s *Server) consumePreToolTicket(ctx context.Context, ws, toolName, argsHas
 		}
 	}
 	return false
+}
+
+func (s *Server) checkLockdown(ctx context.Context, ws string) (bool, string) {
+	c, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer cancel()
+	resp, err := ipc.CallAdmin(c, s.layout.AdminSockPath, ipc.AdminRequest{
+		Type:          "get_mode",
+		WorkspacePath: ws,
+	})
+	if err == nil && resp.OK {
+		if m, ok := resp.Data.(map[string]any); ok {
+			if eff, _ := m["effectiveMode"].(string); eff == string(trust.ProjectModeLockdown) {
+				src, _ := m["decisionSource"].(string)
+				if src == "" {
+					src = "mode:lockdown"
+				}
+				return true, src
+			}
+		}
+	}
+	return false, ""
 }
 
 func (s *Server) promptViaDaemon(ctx context.Context, ws string, payload ipc.GenericPromptPayload) (bool, string, *trust.Rule, error) {

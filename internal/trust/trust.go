@@ -18,28 +18,79 @@ import (
 	yaml "github.com/bgeesaman/cagey/internal/yamlmini"
 )
 
-type Mode string
+type GlobalMode string
 
 const (
-	ModeFailFast         Mode = "fail-fast"
-	ModeInteractivePopup Mode = "interactive-popup"
-	ModePermissiveAudit  Mode = "permissive-audit"
-	ModeLockdown         Mode = "lockdown"
+	GlobalModeActive   GlobalMode = "active"
+	GlobalModeLockdown GlobalMode = "lockdown"
+	GlobalModeBypass   GlobalMode = "bypass"
 )
 
-func ParseMode(raw string) (Mode, error) {
+func ParseGlobalMode(raw string) (GlobalMode, error) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "fail-fast", "fail_fast", "silent-deny", "silent_deny":
-		return ModeFailFast, nil
-	case "interactive-popup", "interactive_popup", "enforcing", "ask":
-		return ModeInteractivePopup, nil
-	case "permissive-audit", "permissive_audit", "permissive", "permissive_5m", "permissive-5m":
-		return ModePermissiveAudit, nil
+	case "active":
+		return GlobalModeActive, nil
 	case "lockdown":
-		return ModeLockdown, nil
+		return GlobalModeLockdown, nil
+	case "bypass":
+		return GlobalModeBypass, nil
 	default:
-		return "", fmt.Errorf("unknown mode %q (valid: fail-fast, interactive-popup, lockdown)", raw)
+		return "", fmt.Errorf("unknown global mode %q (valid: active, lockdown, bypass)", raw)
 	}
+}
+
+type ProjectMode string
+
+const (
+	ProjectModeSteady   ProjectMode = "steady"
+	ProjectModeLearning ProjectMode = "learning"
+	ProjectModeLockdown ProjectMode = "lockdown"
+	ProjectModeBypass   ProjectMode = "bypass"
+)
+
+func ParseProjectMode(raw string) (ProjectMode, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "steady":
+		return ProjectModeSteady, nil
+	case "learning":
+		return ProjectModeLearning, nil
+	case "lockdown":
+		return ProjectModeLockdown, nil
+	case "bypass":
+		return ProjectModeBypass, nil
+	default:
+		return "", fmt.Errorf("unknown project mode %q (valid: steady, learning, lockdown, bypass)", raw)
+	}
+}
+
+const (
+	MinBypassMinutes = 1
+	MaxBypassMinutes = 120
+)
+
+func ClampBypassMinutes(minutes int) int {
+	if minutes < MinBypassMinutes {
+		return MinBypassMinutes
+	}
+	if minutes > MaxBypassMinutes {
+		return MaxBypassMinutes
+	}
+	return minutes
+}
+
+func clampBypassDuration(d time.Duration) time.Duration {
+	minD := time.Duration(MinBypassMinutes) * time.Minute
+	maxD := time.Duration(MaxBypassMinutes) * time.Minute
+	if d <= 0 {
+		return 5 * time.Minute
+	}
+	if d < minD {
+		return minD
+	}
+	if d > maxD {
+		return maxD
+	}
+	return d
 }
 
 type Action string
@@ -176,6 +227,9 @@ type ProjectProfile struct {
 	Version            int                 `yaml:"version" json:"version"`
 	WorkspaceID        string              `yaml:"workspace_id" json:"workspaceId"`
 	WorkspacePath      string              `yaml:"workspace_path" json:"workspacePath"`
+	Mode               ProjectMode         `yaml:"mode,omitempty" json:"mode,omitempty"`
+	EffectiveMode      ProjectMode         `yaml:"-" json:"effectiveMode,omitempty"`
+	BypassExpiresAt    string              `yaml:"-" json:"bypassExpiresAt,omitempty"`
 	UpdatedAt          string              `yaml:"updated_at,omitempty" json:"updatedAt,omitempty"`
 	NetworkRules       []Rule              `yaml:"network_rules,omitempty" json:"networkRules"`
 	FilesystemMounts   []MountGrant        `yaml:"filesystem_mounts,omitempty" json:"filesystemMounts"`
@@ -550,28 +604,30 @@ type EvalDecision struct {
 	DecisionSource string      `json:"decisionSource"`
 	MatchedRuleID  string      `json:"matchedRuleId,omitempty"`
 	Specificity    Specificity `json:"specificity"`
-	Mode           Mode        `json:"mode"`
+	Mode           ProjectMode `json:"mode"`
 }
 
 var ErrRuleNotFound = errors.New("rule or grant not found")
 
 // Engine manages global baseline rules.yaml, per-project trust profiles (private/projects/*.yaml),
-// ephemeral session/once grants, and the 4 posture modes.
+// ephemeral session/once grants, global posture (active/lockdown/bypass), and per-project modes.
 type Engine struct {
-	mu                  sync.RWMutex
-	layout              *paths.Layout
-	globalRules         []Rule
-	ephemeralRules      []Rule
-	projects            map[string]*ProjectProfile    // workspaceID -> profile
-	ephemeralHostCmds   map[string][]HostCommandGrant // workspaceID -> once host commands
-	ephemeralCreds      map[string][]CredentialBinding
-	ephemeralMCPTools   map[string][]MCPToolGrant
-	ephemeralMounts     map[string][]MountGrant
-	ephemeralLocalhost  map[string]*LocalhostGrant
-	mode                Mode
-	defaultMode         Mode
-	permissiveExpiresAt time.Time
-	seqCounter          atomic.Uint64
+	mu                     sync.RWMutex
+	layout                 *paths.Layout
+	globalRules            []Rule
+	ephemeralRules         []Rule
+	projects               map[string]*ProjectProfile    // workspaceID -> profile
+	ephemeralHostCmds      map[string][]HostCommandGrant // workspaceID -> once host commands
+	ephemeralCreds         map[string][]CredentialBinding
+	ephemeralMCPTools      map[string][]MCPToolGrant
+	ephemeralMounts        map[string][]MountGrant
+	ephemeralLocalhost     map[string]*LocalhostGrant
+	globalMode             GlobalMode
+	globalBypassExpiresAt  time.Time
+	defaultProjectMode     ProjectMode
+	projectBypassExpiresAt map[string]time.Time // workspaceID -> expiry (in-memory only)
+	projectBypassPaths     map[string]string    // workspaceID -> canonical workspacePath
+	seqCounter             atomic.Uint64
 
 	rulesWatcher    *fswatch.FileWatcher
 	projectsWatcher *fswatch.FileWatcher
@@ -580,10 +636,10 @@ type Engine struct {
 }
 
 type EngineOptions struct {
-	Layout          *paths.Layout
-	DefaultMode     Mode
-	OnChange        func()
-	OnProjectChange func(workspacePath string)
+	Layout             *paths.Layout
+	DefaultProjectMode ProjectMode
+	OnChange           func()
+	OnProjectChange    func(workspacePath string)
 }
 
 func NewEngine(opts EngineOptions) (*Engine, error) {
@@ -596,23 +652,27 @@ func NewEngine(opts EngineOptions) (*Engine, error) {
 	if err := EnsureRulesFile(opts.Layout.RulesPath); err != nil {
 		return nil, err
 	}
-	defMode := opts.DefaultMode
-	if defMode == "" {
-		defMode = ModeFailFast
+	defProjMode := opts.DefaultProjectMode
+	switch defProjMode {
+	case ProjectModeSteady, ProjectModeLearning, ProjectModeLockdown:
+	default:
+		defProjMode = ProjectModeSteady
 	}
 
 	e := &Engine{
-		layout:             opts.Layout,
-		projects:           make(map[string]*ProjectProfile),
-		ephemeralHostCmds:  make(map[string][]HostCommandGrant),
-		ephemeralCreds:     make(map[string][]CredentialBinding),
-		ephemeralMCPTools:  make(map[string][]MCPToolGrant),
-		ephemeralMounts:    make(map[string][]MountGrant),
-		ephemeralLocalhost: make(map[string]*LocalhostGrant),
-		mode:               defMode,
-		defaultMode:        defMode,
-		onChange:           opts.OnChange,
-		onProjectChange:    opts.OnProjectChange,
+		layout:                 opts.Layout,
+		projects:               make(map[string]*ProjectProfile),
+		ephemeralHostCmds:      make(map[string][]HostCommandGrant),
+		ephemeralCreds:         make(map[string][]CredentialBinding),
+		ephemeralMCPTools:      make(map[string][]MCPToolGrant),
+		ephemeralMounts:        make(map[string][]MountGrant),
+		ephemeralLocalhost:     make(map[string]*LocalhostGrant),
+		globalMode:             GlobalModeActive,
+		defaultProjectMode:     defProjMode,
+		projectBypassExpiresAt: make(map[string]time.Time),
+		projectBypassPaths:     make(map[string]string),
+		onChange:               opts.OnChange,
+		onProjectChange:        opts.OnProjectChange,
 	}
 	if err := e.ReloadAll(); err != nil {
 		return nil, err
@@ -708,6 +768,12 @@ func parseProjectProfileYAML(data []byte) (*ProjectProfile, error) {
 	if err := yaml.Unmarshal(data, &prof); err != nil {
 		return nil, fmt.Errorf("parse project profile: %w", err)
 	}
+	switch prof.Mode {
+	case "", ProjectModeSteady, ProjectModeLearning, ProjectModeLockdown:
+	default:
+		// Never allow bypass or unknown modes from disk; fall back to inherited/default mode.
+		prof.Mode = ""
+	}
 	prof.NormalizeSlices()
 	for i := range prof.NetworkRules {
 		r := &prof.NetworkRules[i]
@@ -775,57 +841,278 @@ func (e *Engine) notifyProjectChange(workspacePath string) {
 	}
 }
 
-func (e *Engine) CurrentMode() (Mode, *time.Time) {
+func (e *Engine) DefaultProjectMode() ProjectMode {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.defaultProjectMode
+}
+
+func (e *Engine) CurrentGlobalMode() (GlobalMode, *time.Time) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	mode := e.effectiveModeLocked(time.Now())
-	if mode == ModePermissiveAudit {
-		exp := e.permissiveExpiresAt
-		return mode, &exp
+	now := time.Now()
+	e.expireStaleBypassesLocked(now)
+	if e.globalMode == GlobalModeBypass {
+		exp := e.globalBypassExpiresAt
+		return e.globalMode, &exp
 	}
-	return mode, nil
+	return e.globalMode, nil
 }
 
-func (e *Engine) effectiveModeLocked(now time.Time) Mode {
-	if e.mode == ModePermissiveAudit && !now.Before(e.permissiveExpiresAt) {
-		if e.defaultMode != "" && e.defaultMode != ModePermissiveAudit {
-			e.mode = e.defaultMode
-		} else {
-			e.mode = ModeFailFast
+func (e *Engine) expireStaleBypassesLocked(now time.Time) bool {
+	changed := false
+	if e.globalMode == GlobalModeBypass && !now.Before(e.globalBypassExpiresAt) {
+		e.globalMode = GlobalModeActive
+		e.globalBypassExpiresAt = time.Time{}
+		changed = true
+	}
+	for wsID, exp := range e.projectBypassExpiresAt {
+		if !now.Before(exp) {
+			delete(e.projectBypassExpiresAt, wsID)
+			delete(e.projectBypassPaths, wsID)
+			changed = true
 		}
-		e.permissiveExpiresAt = time.Time{}
 	}
-	return e.mode
+	return changed
 }
 
-func (e *Engine) SetMode(mode Mode) error {
-	if mode == ModePermissiveAudit {
-		return errors.New("permissive-audit mode requires SetPermissive from GUI ui.sock")
+// ExpireStaleBypasses cleans up any expired global or per-project bypass timers and returns true if any expired.
+func (e *Engine) ExpireStaleBypasses() bool {
+	e.mu.Lock()
+	changed := e.expireStaleBypassesLocked(time.Now())
+	e.mu.Unlock()
+	return changed
+}
+
+func (e *Engine) SetGlobalMode(mode GlobalMode) error {
+	if mode == GlobalModeBypass {
+		return errors.New("global bypass mode requires SetGlobalBypass from GUI ui.sock")
 	}
 	switch mode {
-	case ModeFailFast, ModeInteractivePopup, ModeLockdown:
+	case GlobalModeActive, GlobalModeLockdown:
 	default:
-		return fmt.Errorf("invalid mode %q", mode)
+		return fmt.Errorf("invalid global mode %q (valid: active, lockdown)", mode)
 	}
 	e.mu.Lock()
-	e.mode = mode
-	e.permissiveExpiresAt = time.Time{}
+	e.globalMode = mode
+	e.globalBypassExpiresAt = time.Time{}
 	e.mu.Unlock()
 	e.notifyChange()
 	return nil
 }
 
-func (e *Engine) SetPermissive(d time.Duration) time.Time {
-	if d <= 0 {
-		d = 5 * time.Minute
-	}
+func (e *Engine) SetGlobalBypass(d time.Duration) time.Time {
+	d = clampBypassDuration(d)
 	exp := time.Now().UTC().Add(d)
 	e.mu.Lock()
-	e.mode = ModePermissiveAudit
-	e.permissiveExpiresAt = exp
+	e.globalMode = GlobalModeBypass
+	e.globalBypassExpiresAt = exp
 	e.mu.Unlock()
 	e.notifyChange()
 	return exp
+}
+
+type ancestorCandidate struct {
+	wsID string
+	path string
+}
+
+func (e *Engine) collectAncestorsLocked(canon string) []ancestorCandidate {
+	if canon == "" || canon == "/" {
+		return nil
+	}
+	seen := make(map[string]string)
+	for id, prof := range e.projects {
+		if prof != nil && prof.WorkspacePath != "" && prof.WorkspacePath != canon {
+			if strings.HasPrefix(canon, prof.WorkspacePath+string(filepath.Separator)) {
+				seen[id] = prof.WorkspacePath
+			}
+		}
+	}
+	for id, p := range e.projectBypassPaths {
+		if p != "" && p != canon {
+			if strings.HasPrefix(canon, p+string(filepath.Separator)) {
+				seen[id] = p
+			}
+		}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]ancestorCandidate, 0, len(seen))
+	for id, p := range seen {
+		out = append(out, ancestorCandidate{wsID: id, path: p})
+	}
+	// Sort nearest parent (longest path) first.
+	sort.Slice(out, func(i, j int) bool {
+		return len(out[i].path) > len(out[j].path)
+	})
+	return out
+}
+
+func (e *Engine) resolveProjectModeLocked(workspacePath string, now time.Time) (ProjectMode, string, *time.Time) {
+	e.expireStaleBypassesLocked(now)
+	if strings.TrimSpace(workspacePath) == "" {
+		return e.defaultProjectMode, "mode:default-" + string(e.defaultProjectMode), nil
+	}
+	_, wsID, canon := e.layout.ProjectFilePath(workspacePath)
+	if canon == "" {
+		return e.defaultProjectMode, "mode:default-" + string(e.defaultProjectMode), nil
+	}
+
+	ancestors := e.collectAncestorsLocked(canon)
+
+	// 1. Parent Lockdown always wins over subfolders.
+	for _, anc := range ancestors {
+		if prof := e.projects[anc.wsID]; prof != nil && prof.Mode == ProjectModeLockdown {
+			return ProjectModeLockdown, "mode:project-lockdown", nil
+		}
+	}
+
+	// 2. Self explicit lockdown, active bypass, or explicit mode.
+	if prof := e.projects[wsID]; prof != nil && prof.Mode == ProjectModeLockdown {
+		return ProjectModeLockdown, "mode:project-lockdown", nil
+	}
+	if exp, ok := e.projectBypassExpiresAt[wsID]; ok {
+		cpExp := exp
+		return ProjectModeBypass, "mode:project-bypass", &cpExp
+	}
+	if prof := e.projects[wsID]; prof != nil && prof.Mode != "" {
+		return prof.Mode, "mode:project-" + string(prof.Mode), nil
+	}
+
+	// 3. Inherit nearest parent folder's active bypass or explicit mode when unset.
+	for _, anc := range ancestors {
+		if exp, ok := e.projectBypassExpiresAt[anc.wsID]; ok {
+			cpExp := exp
+			return ProjectModeBypass, "mode:project-bypass", &cpExp
+		}
+		if prof := e.projects[anc.wsID]; prof != nil && prof.Mode != "" {
+			return prof.Mode, "mode:project-" + string(prof.Mode), nil
+		}
+	}
+
+	// 4. Fallback to default project mode.
+	return e.defaultProjectMode, "mode:default-" + string(e.defaultProjectMode), nil
+}
+
+func (e *Engine) effectiveEvalModeLocked(workspacePath string, now time.Time) (ProjectMode, string, *time.Time) {
+	e.expireStaleBypassesLocked(now)
+	if e.globalMode == GlobalModeLockdown {
+		return ProjectModeLockdown, "mode:global-lockdown", nil
+	}
+	if e.globalMode == GlobalModeBypass {
+		exp := e.globalBypassExpiresAt
+		return ProjectModeBypass, "mode:global-bypass", &exp
+	}
+	return e.resolveProjectModeLocked(workspacePath, now)
+}
+
+// EffectiveMode resolves the full Global x Project operating mode for workspacePath.
+func (e *Engine) EffectiveMode(workspacePath string) (ProjectMode, string, *time.Time) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.effectiveEvalModeLocked(workspacePath, time.Now())
+}
+
+// IsLockedDown returns true (with decisionSource) if either Global or workspacePath (or an ancestor) is in lockdown.
+func (e *Engine) IsLockedDown(workspacePath string) (bool, string) {
+	mode, src, _ := e.EffectiveMode(workspacePath)
+	if mode == ProjectModeLockdown {
+		return true, src
+	}
+	return false, ""
+}
+
+// ProjectModeStatus returns the workspace's persisted mode ("" if inheriting/default), its resolved project mode, and any project bypass expiry.
+func (e *Engine) ProjectModeStatus(workspacePath string) (configured ProjectMode, effective ProjectMode, bypassExpiresAt *time.Time) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	now := time.Now()
+	if strings.TrimSpace(workspacePath) != "" {
+		_, wsID, _ := e.layout.ProjectFilePath(workspacePath)
+		if prof := e.projects[wsID]; prof != nil {
+			configured = prof.Mode
+		}
+	}
+	effective, _, bypassExpiresAt = e.resolveProjectModeLocked(workspacePath, now)
+	return configured, effective, bypassExpiresAt
+}
+
+// SetProjectMode persists steady, learning, or lockdown for workspacePath (clearing any active project bypass).
+func (e *Engine) SetProjectMode(workspacePath string, mode ProjectMode) (ProjectProfile, error) {
+	if strings.TrimSpace(workspacePath) == "" {
+		return ProjectProfile{}, errors.New("workspacePath is required")
+	}
+	if mode == ProjectModeBypass {
+		return ProjectProfile{}, errors.New("project bypass mode requires SetProjectBypass from GUI ui.sock")
+	}
+	switch mode {
+	case ProjectModeSteady, ProjectModeLearning, ProjectModeLockdown:
+	default:
+		return ProjectProfile{}, fmt.Errorf("invalid project mode %q (valid: steady, learning, lockdown)", mode)
+	}
+
+	e.mu.Lock()
+	prof, filePath, canon := e.getOrCreateProjectLocked(workspacePath)
+	if mode != ProjectModeLockdown {
+		for _, anc := range e.collectAncestorsLocked(canon) {
+			if ancProf := e.projects[anc.wsID]; ancProf != nil && ancProf.Mode == ProjectModeLockdown {
+				e.mu.Unlock()
+				return ProjectProfile{}, fmt.Errorf("parent workspace %s is in lockdown; unlock parent workspace first", anc.path)
+			}
+		}
+	}
+	delete(e.projectBypassExpiresAt, prof.WorkspaceID)
+	delete(e.projectBypassPaths, prof.WorkspaceID)
+	prof.Mode = mode
+	if err := e.saveProjectLocked(prof, filePath); err != nil {
+		e.mu.Unlock()
+		return ProjectProfile{}, err
+	}
+	e.mu.Unlock()
+
+	e.notifyChange()
+	e.notifyProjectChange(canon)
+	return e.GetProjectProfile(canon), nil
+}
+
+// SetProjectBypass enables temporary in-memory network/SSH bypass for workspacePath (clamped 1..120m).
+func (e *Engine) SetProjectBypass(workspacePath string, d time.Duration) (time.Time, error) {
+	if strings.TrimSpace(workspacePath) == "" {
+		return time.Time{}, errors.New("workspacePath is required")
+	}
+	_, wsID, canon := e.layout.ProjectFilePath(workspacePath)
+	d = clampBypassDuration(d)
+	exp := time.Now().UTC().Add(d)
+
+	e.mu.Lock()
+	for _, anc := range e.collectAncestorsLocked(canon) {
+		if ancProf := e.projects[anc.wsID]; ancProf != nil && ancProf.Mode == ProjectModeLockdown {
+			e.mu.Unlock()
+			return time.Time{}, fmt.Errorf("parent workspace %s is in lockdown; unlock parent workspace first", anc.path)
+		}
+	}
+	// If this project itself was persisted in lockdown, step its persisted mode back to steady so when bypass expires it doesn't silently snap back into lockdown unexpectedly—or keep persisted mode? Wait: reverting to steady if unset, or if it was lockdown clear lockdown? No: if a repo was in steady or learning, keep steady/learning; if it was in lockdown, clearing lockdown to steady or keeping lockdown? Wait: user expects bypass to expire back to steady/learning (or whatever mode it had); if they explicitly bypassed a locked-down repo, reverting back to lockdown after 5m is actually safe and predictable!
+	e.projectBypassExpiresAt[wsID] = exp
+	e.projectBypassPaths[wsID] = canon
+	e.mu.Unlock()
+
+	e.notifyChange()
+	return exp, nil
+}
+
+// ClearProjectBypass ends an active temporary bypass on workspacePath immediately.
+func (e *Engine) ClearProjectBypass(workspacePath string) {
+	if strings.TrimSpace(workspacePath) == "" {
+		return
+	}
+	_, wsID, _ := e.layout.ProjectFilePath(workspacePath)
+	e.mu.Lock()
+	delete(e.projectBypassExpiresAt, wsID)
+	delete(e.projectBypassPaths, wsID)
+	e.mu.Unlock()
+	e.notifyChange()
 }
 
 // GetProjectProfile returns a deep copy of the project profile for workspacePath
@@ -833,8 +1120,9 @@ func (e *Engine) SetPermissive(d time.Duration) time.Time {
 // plus any active `once` host commands).
 func (e *Engine) GetProjectProfile(workspacePath string) ProjectProfile {
 	_, wsID, canon := e.layout.ProjectFilePath(workspacePath)
-	e.mu.RLock()
-	defer e.mu.RUnlock()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	now := time.Now()
 
 	var out ProjectProfile
 	if existing, ok := e.projects[wsID]; ok && existing != nil {
@@ -846,6 +1134,14 @@ func (e *Engine) GetProjectProfile(workspacePath string) ProjectProfile {
 			WorkspacePath: canon,
 		}
 		out.NormalizeSlices()
+	}
+
+	effMode, _, exp := e.resolveProjectModeLocked(canon, now)
+	out.EffectiveMode = effMode
+	if exp != nil {
+		out.BypassExpiresAt = exp.UTC().Format(time.RFC3339Nano)
+	} else {
+		out.BypassExpiresAt = ""
 	}
 
 	// Merge grants from any ancestor workspace profile (e.g. parent ~/code/acme when cwd is ~/code/acme/service)
@@ -974,15 +1270,42 @@ func cloneProjectProfile(p *ProjectProfile) ProjectProfile {
 }
 
 func (e *Engine) ListProjects() []ProjectProfile {
-	e.mu.RLock()
-	defer e.mu.RUnlock()
-	out := make([]ProjectProfile, 0, len(e.projects))
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	now := time.Now()
+	e.expireStaleBypassesLocked(now)
+
+	seen := make(map[string]bool, len(e.projects)+len(e.projectBypassPaths))
+	out := make([]ProjectProfile, 0, len(e.projects)+len(e.projectBypassPaths))
 	for wsID, p := range e.projects {
+		seen[wsID] = true
 		cp := cloneProjectProfile(p)
 		for _, hc := range e.ephemeralHostCmds[wsID] {
 			if !hc.Consumed {
 				cp.HostCommands = append(cp.HostCommands, hc)
 			}
+		}
+		effMode, _, exp := e.resolveProjectModeLocked(cp.WorkspacePath, now)
+		cp.EffectiveMode = effMode
+		if exp != nil {
+			cp.BypassExpiresAt = exp.UTC().Format(time.RFC3339Nano)
+		}
+		out = append(out, cp)
+	}
+	for wsID, canon := range e.projectBypassPaths {
+		if seen[wsID] || canon == "" {
+			continue
+		}
+		cp := ProjectProfile{
+			Version:       1,
+			WorkspaceID:   wsID,
+			WorkspacePath: canon,
+		}
+		cp.NormalizeSlices()
+		effMode, _, exp := e.resolveProjectModeLocked(canon, now)
+		cp.EffectiveMode = effMode
+		if exp != nil {
+			cp.BypassExpiresAt = exp.UTC().Format(time.RFC3339Nano)
 		}
 		out = append(out, cp)
 	}
@@ -1792,6 +2115,8 @@ func (e *Engine) ResetProject(workspacePath string) error {
 	filePath, wsID, canon := e.layout.ProjectFilePath(workspacePath)
 	e.mu.Lock()
 	delete(e.projects, wsID)
+	delete(e.projectBypassExpiresAt, wsID)
+	delete(e.projectBypassPaths, wsID)
 	delete(e.ephemeralHostCmds, wsID)
 	delete(e.ephemeralCreds, wsID)
 	delete(e.ephemeralMCPTools, wsID)
@@ -1961,18 +2286,19 @@ func (e *Engine) RemoveRule(ruleID string) (Rule, error) {
 
 func (e *Engine) EvaluateConnect(in EvalInput) EvalDecision {
 	now := time.Now()
+	normIn := normalizeInput(in)
+
 	e.mu.Lock()
-	mode := e.effectiveModeLocked(now)
-	if mode == ModeLockdown {
+	mode, modeSrc, _ := e.effectiveEvalModeLocked(normIn.Workspace, now)
+	if mode == ProjectModeLockdown {
 		e.mu.Unlock()
 		return EvalDecision{
 			Action:         ActionDeny,
-			DecisionSource: "mode:lockdown",
+			DecisionSource: modeSrc,
 			Mode:           mode,
 		}
 	}
 
-	normIn := normalizeInput(in)
 	var bestRule *Rule
 	var bestSpec Specificity
 
@@ -2031,20 +2357,20 @@ func (e *Engine) EvaluateL7(in EvalInput) EvalDecision {
 	normIn := normalizeInput(in)
 
 	e.mu.Lock()
-	mode := e.effectiveModeLocked(now)
-	if mode == ModeLockdown {
+	mode, modeSrc, _ := e.effectiveEvalModeLocked(normIn.Workspace, now)
+	if mode == ProjectModeLockdown {
 		e.mu.Unlock()
 		return EvalDecision{
 			Action:         ActionDeny,
-			DecisionSource: "mode:lockdown",
+			DecisionSource: modeSrc,
 			Mode:           mode,
 		}
 	}
-	if mode == ModePermissiveAudit {
+	if mode == ProjectModeBypass {
 		e.mu.Unlock()
 		return EvalDecision{
 			Action:         ActionAllow,
-			DecisionSource: "mode:permissive-audit",
+			DecisionSource: modeSrc,
 			Mode:           mode,
 		}
 	}
@@ -2119,14 +2445,14 @@ func (e *Engine) EvaluateL7(in EvalInput) EvalDecision {
 		}
 	}
 
-	if mode == ModeFailFast {
+	if mode == ProjectModeSteady {
 		var matchedID string
 		if bestRule != nil {
 			matchedID = bestRule.ID
 		}
 		return EvalDecision{
 			Action:         ActionDeny,
-			DecisionSource: "mode:fail-fast",
+			DecisionSource: "mode:steady",
 			MatchedRuleID:  matchedID,
 			Specificity:    bestSpec,
 			Mode:           mode,
