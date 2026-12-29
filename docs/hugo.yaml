@@ -55,5 +55,4 @@ params:
     displayPoweredBy: false
 
   editURL:
-    enable: true
-    base: "https://github.com/bgeesaman/cagey/edit/main/docs/content"
+    enable: false

@@ -1,0 +1,7 @@
+@media (min-width: 48.0625rem) {
+  aside.hextra-sidebar-container {
+    position: sticky;
+    top: var(--hextra-navbar-height);
+    align-self: flex-start;
+  }
+}

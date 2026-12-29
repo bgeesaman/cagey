@@ -1,6 +1,9 @@
 ---
 title: Getting Started
+type: docs
 weight: 1
+prev: /
+next: /guide/supported-agents
 ---
 
 `cagey` runs on **macOS 14 (Sonoma) or newer** on Apple Silicon or Intel.

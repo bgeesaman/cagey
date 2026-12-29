@@ -1,6 +1,10 @@
 ---
+linkTitle: Overview
 type: docs
 toc: true
+next: /guide/getting-started
+cascade:
+  type: docs
 ---
 
 <div class="cagey-hero-logo" style="margin: 1rem 0 2rem; max-width: 440px;">

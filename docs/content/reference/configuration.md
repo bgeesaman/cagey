@@ -1,6 +1,8 @@
 ---
 title: Files & Configuration
+type: docs
 weight: 2
+prev: /reference/cli
 ---
 
 By default, all `cagey` state lives under `~/.config/cagey` (overridable via `CAGEY_HOME`).

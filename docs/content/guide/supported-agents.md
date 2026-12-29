@@ -1,6 +1,9 @@
 ---
 title: Supported Agents
+type: docs
 weight: 2
+prev: /guide/getting-started
+next: /how-it-works/sandbox-and-network
 ---
 
 `cagey init` automatically detects which of the five supported CLI coding agents are present on your Mac (either on your `PATH` or via their home config directory) and configures them in place.

@@ -1,6 +1,9 @@
 ---
 title: Sandbox & Network
+type: docs
 weight: 1
+prev: /guide/supported-agents
+next: /how-it-works/credentials
 ---
 
 Every command an agent runs passes through two layers: a `PreToolUse` hook that rewrites the command and checks file paths, followed by `cagey exec`, which compiles and applies a macOS Seatbelt (`sandbox-exec`) profile for that session.

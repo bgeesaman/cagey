@@ -1,6 +1,9 @@
 ---
 title: Credentials & .env Files
+type: docs
 weight: 2
+prev: /how-it-works/sandbox-and-network
+next: /how-it-works/ssh-and-git
 ---
 
 Giving an AI coding agent a real cloud token or `.env` file means that secret sits in process memory, child environments, debug logs, and potentially model context for the rest of the session. If a prompt injection or buggy script sends an environment dump to another endpoint, the real secret is gone.

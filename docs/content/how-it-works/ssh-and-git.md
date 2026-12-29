@@ -1,6 +1,9 @@
 ---
 title: SSH & Git
+type: docs
 weight: 3
+prev: /how-it-works/credentials
+next: /reference/cli
 ---
 
 Coding agents use `git` constantly, which creates an awkward tradeoff on developer machines: you want agents to commit cleanly (including signed commits) and occasionally fetch over SSH, without giving them raw access to `~/.ssh` or letting them quietly push code or hijack your `ssh-agent` to log into production boxes.

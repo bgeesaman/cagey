@@ -1,6 +1,9 @@
 ---
 title: CLI Commands
+type: docs
 weight: 1
+prev: /how-it-works/ssh-and-git
+next: /reference/configuration
 ---
 
 Most subcommands accept `--json` when you want machine-readable output for scripts.
