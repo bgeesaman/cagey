@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "cagey": {
+      "command": "cagey",
+      "args": ["mcp", "--harness=agy"]
+    }
+  }
+}

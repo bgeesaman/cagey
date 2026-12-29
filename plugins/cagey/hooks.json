@@ -1,0 +1,28 @@
+{
+  "cagey": {
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "cagey hook --harness=agy",
+            "timeout": 60
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "cagey hook --harness=agy",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
