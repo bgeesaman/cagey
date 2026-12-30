@@ -49,7 +49,8 @@ bypass:
   default_minutes: 5                 # Default GUI bypass duration (1..120 minutes)
 
 approval:
-  timeout_seconds: 25                # Seconds before an unanswered popup auto-denies
+  timeout_seconds: 25                # Seconds before an unanswered L7 HTTP popup auto-denies
+  tool_timeout_seconds: 180          # Seconds before an unanswered MCP / git push / host-command popup auto-denies
 
 logging:
   max_body_bytes: 262144             # 256 KB cap for logged text/JSON/XML/form bodies

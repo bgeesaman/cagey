@@ -334,8 +334,7 @@ func hasCageyHookEntry(raw any, harnessHint string) bool {
 		for _, h := range inner {
 			if hm, ok := h.(map[string]any); ok {
 				cmd, _ := hm["command"].(string)
-				if (strings.Contains(cmd, "cagey") && strings.Contains(cmd, "hook")) ||
-					(harnessHint != "" && strings.Contains(cmd, "hook --harness="+harnessHint)) {
+				if isManagedCageyHookCommand(cmd, harnessHint) {
 					return true
 				}
 			}
@@ -379,6 +378,129 @@ func checkPiStyleProtected(rootDir, harnessName string) (bool, string) {
 	return true, "protected"
 }
 
+const PreToolHookTimeoutSeconds = 240
+
+// isManagedCageyHookCommand strictly matches a cagey-managed hook command (`<cagey-bin> hook [--harness=<h>]`),
+// rejecting unrelated user tools that happen to pass `hook --harness=...` or contain `cagey` in a directory name.
+func isManagedCageyHookCommand(cmd, harnessHint string) bool {
+	tokens, ok := splitSimpleHookCommand(cmd)
+	if !ok || len(tokens) < 2 {
+		return false
+	}
+	if filepath.Base(tokens[0]) != "cagey" || tokens[1] != "hook" {
+		return false
+	}
+	rest := tokens[2:]
+	want := strings.ToLower(strings.TrimSpace(harnessHint))
+	checkHarness := func(val string) bool {
+		v := strings.ToLower(strings.TrimSpace(val))
+		if v == "" {
+			return false
+		}
+		if want != "" {
+			return v == want
+		}
+		for _, sup := range AllSupportedHarnesses {
+			if v == sup {
+				return true
+			}
+		}
+		return false
+	}
+	switch len(rest) {
+	case 0:
+		return want == "" || want == "agy"
+	case 1:
+		if strings.HasPrefix(rest[0], "--harness=") {
+			return checkHarness(strings.TrimPrefix(rest[0], "--harness="))
+		}
+		if strings.HasPrefix(rest[0], "-harness=") {
+			return checkHarness(strings.TrimPrefix(rest[0], "-harness="))
+		}
+		return false
+	case 2:
+		if rest[0] == "--harness" || rest[0] == "-harness" {
+			return checkHarness(rest[1])
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func splitSimpleHookCommand(s string) ([]string, bool) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return nil, false
+	}
+	var tokens []string
+	var cur strings.Builder
+	inToken := false
+	inSingle := false
+	inDouble := false
+
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inSingle {
+			if c == '\'' {
+				inSingle = false
+			} else {
+				cur.WriteByte(c)
+			}
+			continue
+		}
+		if inDouble {
+			if c == '"' {
+				inDouble = false
+				continue
+			}
+			if c == '$' || c == '`' {
+				return nil, false
+			}
+			if c == '\\' && i+1 < len(s) {
+				i++
+				cur.WriteByte(s[i])
+				continue
+			}
+			cur.WriteByte(c)
+			continue
+		}
+		switch c {
+		case ' ', '\t':
+			if inToken {
+				tokens = append(tokens, cur.String())
+				cur.Reset()
+				inToken = false
+			}
+		case '\'':
+			inSingle = true
+			inToken = true
+		case '"':
+			inDouble = true
+			inToken = true
+		case ';', '|', '&', '<', '>', '`', '$', '\n', '\r':
+			return nil, false
+		case '\\':
+			if i+1 >= len(s) {
+				return nil, false
+			}
+			i++
+			inToken = true
+			cur.WriteByte(s[i])
+		default:
+			inToken = true
+			cur.WriteByte(c)
+		}
+	}
+	if inSingle || inDouble {
+		return nil, false
+	}
+	if inToken {
+		tokens = append(tokens, cur.String())
+	}
+	return tokens, true
+}
+
 // RefreshExistingPiExtensions updates already-installed omp/pi cagey.ts extensions in place on daemon
 // startup so upgraded cagey binaries keep their zero-dep TypeScript shim current without touching unconfigured agents.
 func RefreshExistingPiExtensions(cageyBin, userHomeOverride string) {
@@ -409,6 +531,100 @@ func RefreshExistingPiExtensions(cageyBin, userHomeOverride string) {
 		rendered := RenderPiExtensionTS(cageyBin, pair.name)
 		if !bytes.Equal(existing, rendered) {
 			_ = paths.WritePublicFile(extPath, rendered)
+		}
+	}
+}
+
+// RefreshExistingHookTimeouts upgrades existing cagey-managed PreToolUse hook entries with
+// legacy `"timeout": 60` to `240` across Antigravity, Claude Code, and Codex config files
+// without modifying user-owned hooks or touching uninitialized harnesses.
+func RefreshExistingHookTimeouts(userHomeOverride string) {
+	dirs, err := resolveAllHomes("", "", "", "", "")
+	if err != nil {
+		return
+	}
+	if strings.TrimSpace(userHomeOverride) != "" {
+		uh := paths.RealPathClean(userHomeOverride)
+		if os.Getenv(paths.EnvGeminiHome) == "" && os.Getenv(paths.EnvAgyHome) == "" {
+			dirs.gemini = filepath.Join(uh, ".gemini")
+		}
+		if os.Getenv(paths.EnvClaudeHome) == "" {
+			dirs.claude = filepath.Join(uh, ".claude")
+		}
+		if os.Getenv(paths.EnvCodexHome) == "" {
+			dirs.codex = filepath.Join(uh, ".codex")
+		}
+	}
+
+	upgradeHookList := func(raw any, harnessHint string) bool {
+		arr, ok := raw.([]any)
+		if !ok {
+			return false
+		}
+		changed := false
+		for _, item := range arr {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			inner, ok := m["hooks"].([]any)
+			if !ok {
+				continue
+			}
+			for _, h := range inner {
+				hm, ok := h.(map[string]any)
+				if !ok {
+					continue
+				}
+				cmd, _ := hm["command"].(string)
+				if !isManagedCageyHookCommand(cmd, harnessHint) {
+					continue
+				}
+				if tVal, ok := hm["timeout"].(float64); ok && int(tVal) == 60 {
+					hm["timeout"] = PreToolHookTimeoutSeconds
+					changed = true
+				}
+			}
+		}
+		return changed
+	}
+
+	for _, agyHooksPath := range []string{
+		filepath.Join(dirs.gemini, "config", "plugins", "cagey", "hooks.json"),
+		filepath.Join(dirs.gemini, "config", "hooks.json"),
+	} {
+		if !pathExists(agyHooksPath) {
+			continue
+		}
+		root, existed, err := readJSONMap(agyHooksPath)
+		if err != nil || !existed {
+			continue
+		}
+		if cageyObj, ok := root["cagey"].(map[string]any); ok {
+			if upgradeHookList(cageyObj["PreToolUse"], "agy") {
+				_ = writeJSONMapAtomic(agyHooksPath, root)
+			}
+		}
+	}
+
+	for _, target := range []struct {
+		path    string
+		harness string
+	}{
+		{filepath.Join(dirs.claude, "settings.json"), "claude"},
+		{filepath.Join(dirs.codex, "hooks.json"), "codex"},
+	} {
+		if !pathExists(target.path) {
+			continue
+		}
+		root, existed, err := readJSONMap(target.path)
+		if err != nil || !existed {
+			continue
+		}
+		if hooksObj, ok := root["hooks"].(map[string]any); ok {
+			if upgradeHookList(hooksObj["PreToolUse"], target.harness) {
+				_ = writeJSONMapAtomic(target.path, root)
+			}
 		}
 	}
 }
@@ -582,13 +798,23 @@ func initClaude(claudeDir, cageyBin string, layout *paths.Layout) error {
 
 	// Place cagey PreToolUse FIRST in array + PostToolUse
 	hookCmd := formatShellBinCmd(cageyBin, "hook --harness=claude")
-	cageyEntry := map[string]any{
+	cageyPreEntry := map[string]any{
 		"matcher": "*",
 		"hooks": []any{
 			map[string]any{
 				"type":    "command",
 				"command": hookCmd,
-				"timeout": 60,
+				"timeout": PreToolHookTimeoutSeconds,
+			},
+		},
+	}
+	cageyPostEntry := map[string]any{
+		"matcher": "*",
+		"hooks": []any{
+			map[string]any{
+				"type":    "command",
+				"command": hookCmd,
+				"timeout": 10,
 			},
 		},
 	}
@@ -597,8 +823,8 @@ func initClaude(claudeDir, cageyBin string, layout *paths.Layout) error {
 	if hooksObj == nil {
 		hooksObj = make(map[string]any)
 	}
-	hooksObj["PreToolUse"] = prependUniqueClaudeHook(hooksObj["PreToolUse"], cageyEntry)
-	hooksObj["PostToolUse"] = prependUniqueClaudeHook(hooksObj["PostToolUse"], cageyEntry)
+	hooksObj["PreToolUse"] = prependUniqueClaudeHook(hooksObj["PreToolUse"], cageyPreEntry)
+	hooksObj["PostToolUse"] = prependUniqueClaudeHook(hooksObj["PostToolUse"], cageyPostEntry)
 	root["hooks"] = hooksObj
 
 	// Remove any legacy mcpServers key from `<claudeDir>/settings.json` (Claude Code reads user MCPs from `~/.claude.json`)
@@ -740,7 +966,7 @@ func removeCageyClaudeHooks(existing any) []any {
 			for _, h := range inner {
 				if hm, ok := h.(map[string]any); ok {
 					cmd, _ := hm["command"].(string)
-					if strings.Contains(cmd, "hook --harness=claude") || strings.Contains(cmd, "hook --harness=codex") {
+					if isManagedCageyHookCommand(cmd, "claude") || isManagedCageyHookCommand(cmd, "codex") {
 						isCagey = true
 						break
 					}
@@ -776,13 +1002,23 @@ func initCodex(codexDir, cageyBin string, layout *paths.Layout) error {
 		_ = createBackupOnce(hooksPath)
 	}
 	hookCmd := formatShellBinCmd(cageyBin, "hook --harness=codex")
-	cageyEntry := map[string]any{
+	cageyPreEntry := map[string]any{
 		"matcher": "*",
 		"hooks": []any{
 			map[string]any{
 				"type":    "command",
 				"command": hookCmd,
-				"timeout": 60,
+				"timeout": PreToolHookTimeoutSeconds,
+			},
+		},
+	}
+	cageyPostEntry := map[string]any{
+		"matcher": "*",
+		"hooks": []any{
+			map[string]any{
+				"type":    "command",
+				"command": hookCmd,
+				"timeout": 10,
 			},
 		},
 	}
@@ -790,8 +1026,8 @@ func initCodex(codexDir, cageyBin string, layout *paths.Layout) error {
 	if hooksObj == nil {
 		hooksObj = make(map[string]any)
 	}
-	hooksObj["PreToolUse"] = prependUniqueClaudeHook(hooksObj["PreToolUse"], cageyEntry)
-	hooksObj["PostToolUse"] = prependUniqueClaudeHook(hooksObj["PostToolUse"], cageyEntry)
+	hooksObj["PreToolUse"] = prependUniqueClaudeHook(hooksObj["PreToolUse"], cageyPreEntry)
+	hooksObj["PostToolUse"] = prependUniqueClaudeHook(hooksObj["PostToolUse"], cageyPostEntry)
 	hooksRoot["hooks"] = hooksObj
 	if err := writeJSONMapAtomic(hooksPath, hooksRoot); err != nil {
 		return err

@@ -635,11 +635,16 @@ private final class FirstMouseHostingView<Content: View>: NSHostingView<Content>
 @MainActor
 private final class ApprovalCardViewModel: ObservableObject {
     @Published var approval: PendingApprovalModel
+    @Published var now: Date = Date()
+    @Published var receivedAt: Date = Date()
     var triggerPrimaryAction: (() -> Void)?
     var triggerSessionAction: (() -> Void)?
 
     init(approval: PendingApprovalModel) {
         self.approval = approval
+        let t = Date()
+        self.now = t
+        self.receivedAt = t
     }
 }
 
@@ -652,6 +657,8 @@ private struct LiveApprovalHostView: View {
     var body: some View {
         ApprovalContentView(
             approval: viewModel.approval,
+            currentTime: viewModel.now,
+            receivedAt: viewModel.receivedAt,
             onPreset: onPreset,
             onCustomRule: onCustomRule,
             onIntrinsicHeightChanged: onIntrinsicHeightChanged,
@@ -672,6 +679,7 @@ private struct LiveApprovalHostView: View {
 public final class ApprovalPanelController {
     private var window: KeyableApprovalWindow?
     private var viewModel: ApprovalCardViewModel?
+    private var countdownTimer: Timer?
     private var lastRequestID: String?
     private var previousApp: NSRunningApplication?
     private weak var appState: AppState?
@@ -705,7 +713,10 @@ public final class ApprovalPanelController {
         if let existing = window, let vm = viewModel {
             let wasVisible = existing.isVisible
             vm.approval = approval
+            let now = Date()
+            vm.now = now
             if isNewRequest || !wasVisible {
+                vm.receivedAt = now
                 capturePreviousAppIfNeeded()
                 existing.contentView?.layoutSubtreeIfNeeded()
                 let fittedHeight = max(210, existing.contentView?.fittingSize.height ?? 260)
@@ -722,6 +733,7 @@ public final class ApprovalPanelController {
                     self?.resizePanelSmoothly(width: panelWidth, height: 0)
                 }
             }
+            startCountdownTimer()
             return
         }
 
@@ -790,6 +802,18 @@ public final class ApprovalPanelController {
         positionTopRight(newWin, width: panelWidth, height: fittedHeight, state: state)
         activateAndOrderFront(newWin)
         self.window = newWin
+        startCountdownTimer()
+    }
+
+    private func startCountdownTimer() {
+        countdownTimer?.invalidate()
+        let t = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.viewModel?.now = Date()
+            }
+        }
+        RunLoop.main.add(t, forMode: .common)
+        countdownTimer = t
     }
 
     private func positionTopRight(_ win: NSWindow, width: CGFloat, height: CGFloat, state: AppState) {
@@ -820,6 +844,8 @@ public final class ApprovalPanelController {
     }
 
     public func dismiss() {
+        countdownTimer?.invalidate()
+        countdownTimer = nil
         lastRequestID = nil
         let wasVisible = window?.isVisible == true
         window?.orderOut(nil)
@@ -978,12 +1004,13 @@ public struct HardwareTapHUDView: View {
 
 public struct ApprovalContentView: View {
     public let approval: PendingApprovalModel
+    public let currentTime: Date?
+    public let receivedAt: Date?
     public let onPreset: (String) -> Void
     public let onCustomRule: (CustomRulePayload) -> Void
     public var onIntrinsicHeightChanged: ((CGFloat) -> Void)?
     public var onBindKeyboardActions: ((@escaping () -> Void, @escaping () -> Void) -> Void)?
 
-    @State private var now = Date()
     @State private var showHeaders = false
     @State private var showRuleOptions: Bool
     @State private var selectedPresetID: String = "requested"
@@ -999,17 +1026,19 @@ public struct ApprovalContentView: View {
     @State private var advHeaderMode: String = "present"
     @State private var advHeaderValue: String = ""
 
-    private let timer = Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
-
     public init(
         approval: PendingApprovalModel,
         initialExpanded: Bool = false,
+        currentTime: Date? = nil,
+        receivedAt: Date? = nil,
         onPreset: @escaping (String) -> Void,
         onCustomRule: @escaping (CustomRulePayload) -> Void,
         onIntrinsicHeightChanged: ((CGFloat) -> Void)? = nil,
         onBindKeyboardActions: ((@escaping () -> Void, @escaping () -> Void) -> Void)? = nil
     ) {
         self.approval = approval
+        self.currentTime = currentTime
+        self.receivedAt = receivedAt
         self._showRuleOptions = State(initialValue: initialExpanded)
         self.onPreset = onPreset
         self.onCustomRule = onCustomRule
@@ -1018,11 +1047,17 @@ public struct ApprovalContentView: View {
     }
 
     private var remainingSecondsComputed: Int {
+        let refNow = currentTime ?? Date()
         if let expStr = approval.expiresAt,
            let expDate = ISO8601DateFormatter.cageyFlexible(expStr) {
-            return max(0, Int(ceil(expDate.timeIntervalSince(now))))
+            return max(0, Int(ceil(expDate.timeIntervalSince(refNow))))
         }
-        return max(0, approval.remainingSeconds ?? 25)
+        let base = max(0, approval.remainingSeconds ?? 25)
+        if let rcv = receivedAt {
+            let elapsed = max(0, Int(floor(refNow.timeIntervalSince(rcv))))
+            return max(0, base - elapsed)
+        }
+        return base
     }
 
     private var processDisplayName: String {
@@ -1262,9 +1297,6 @@ public struct ApprovalContentView: View {
             } else if !includeSub {
                 advHost = hostStr
             }
-        }
-        .onReceive(timer) { t in
-            now = t
         }
     }
 

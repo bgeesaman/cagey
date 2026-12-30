@@ -27,21 +27,24 @@ import (
 const ExitFailClosed = 77
 
 type Options struct {
-	Layout        *paths.Layout
-	AdminSockPath string // optional override (used in fail-closed unit tests)
-	NoAutoStart   bool
-	DaemonBinary  string // optional override to `cagey` binary for daemon auto-start
-	Harness       string
-	SessionID     string
-	ToolCallID    string
-	WorkspacePath string
-	Cwd           string
-	ShellCommand  string   // when set via `-c`, invokes `/bin/zsh -c <ShellCommand>`
-	Argv          []string // when ShellCommand == "", executes Argv[0] Argv[1:]...
-	Stdin         io.Reader
-	Stdout        io.Writer
-	Stderr        io.Writer
-	BaseEnv       []string
+	Layout               *paths.Layout
+	AdminSockPath        string // optional override (used in fail-closed unit tests)
+	NoAutoStart          bool
+	DaemonBinary         string // optional override to `cagey` binary for daemon auto-start
+	ExecToken            string // optional per-call correlation token minted during PreToolUse (`-x <token>`)
+	ExecTokenProvided    bool   // true when `-x` / `--exec-token` was passed on CLI
+	Harness              string
+	SessionID            string
+	ToolCallID           string
+	WorkspacePath        string
+	Cwd                  string
+	ShellCommand         string   // when set via `-c`, invokes `/bin/zsh -c <ShellCommand>`
+	ShellCommandProvided bool     // true when `-c` was passed on CLI (including empty `-c ''`)
+	Argv                 []string // when !ShellCommandProvided && ShellCommand == "", executes Argv[0] Argv[1:]...
+	Stdin                io.Reader
+	Stdout               io.Writer
+	Stderr               io.Writer
+	BaseEnv              []string
 }
 
 // Run executes the requested command inside a fresh `/usr/bin/sandbox-exec -f conv-<id>.sb` process.
@@ -61,17 +64,35 @@ func Run(ctx context.Context, opts Options) int {
 		stdin = os.Stdin
 	}
 
+	if (opts.ExecTokenProvided || opts.ExecToken != "") && strings.TrimSpace(opts.ExecToken) == "" {
+		fmt.Fprintln(stderr, "cagey exec: fail-closed: empty exec token (-x)")
+		return ExitFailClosed
+	}
+
+	hasExecToken := opts.ExecTokenProvided || strings.TrimSpace(opts.ExecToken) != ""
+	hasShellCmd := opts.ShellCommandProvided || opts.ShellCommand != ""
+	if hasShellCmd && len(opts.Argv) > 0 {
+		fmt.Fprintln(stderr, "cagey exec: cannot combine -c <cmd> with positional arguments")
+		if hasExecToken {
+			return ExitFailClosed
+		}
+		return 2
+	}
+
 	var targetArgv []string
-	if opts.ShellCommand != "" {
+	if hasShellCmd {
 		shellBin := "/bin/zsh"
 		if _, err := os.Stat(shellBin); err != nil {
 			shellBin = "/bin/sh"
 		}
-		targetArgv = []string{shellBin, "-c", opts.ShellCommand}
+		targetArgv = []string{shellBin, "-c", "--", opts.ShellCommand}
 	} else if len(opts.Argv) > 0 {
 		targetArgv = opts.Argv
 	} else {
 		fmt.Fprintln(stderr, "cagey exec: missing command (specify -c <cmd> or -- <prog> [args...])")
+		if hasExecToken {
+			return ExitFailClosed
+		}
 		return 2
 	}
 
@@ -96,47 +117,52 @@ func Run(ctx context.Context, opts Options) int {
 	}
 	envMap := parseEnvMap(baseEnv)
 
+	execToken := strings.TrimSpace(opts.ExecToken)
+	origCwd, _ := os.Getwd()
 	ws := opts.WorkspacePath
-	if ws == "" {
-		ws = envMap["CAGEY_WORKSPACE"]
-	}
 	cwd := opts.Cwd
-	if cwd == "" {
-		origCwd, _ := os.Getwd()
-		if ws != "" {
-			cleanWS := paths.RealPathClean(ws)
-			cleanOrig := paths.RealPathClean(origCwd)
-			if cleanOrig != "" && (cleanOrig == cleanWS || strings.HasPrefix(cleanOrig, cleanWS+"/")) {
-				cwd = cleanOrig
-			} else {
-				cwd = cleanWS
-			}
-		} else {
-			cwd = origCwd
-		}
-	}
-	if ws == "" {
-		ws = cwd
-	}
 	sessionID := strings.TrimSpace(opts.SessionID)
-	if sessionID == "" {
-		sessionID = firstNonEmpty(
-			envMap["CAGEY_SESSION_ID"],
-			envMap["ANTIGRAVITY_CONVERSATION_ID"],
-			envMap["CLAUDE_SESSION_ID"],
-			"default",
-		)
-	}
 	harness := strings.TrimSpace(opts.Harness)
-	if harness == "" {
-		harness = firstNonEmpty(envMap["CAGEY_HARNESS"], "agy")
-	}
 	toolCallID := strings.TrimSpace(opts.ToolCallID)
-	if toolCallID == "" {
-		toolCallID = envMap["CAGEY_TOOL_CALL_ID"]
+
+	if execToken == "" {
+		if ws == "" {
+			ws = envMap["CAGEY_WORKSPACE"]
+		}
+		if cwd == "" {
+			if ws != "" {
+				cleanWS := paths.RealPathClean(ws)
+				cleanOrig := paths.RealPathClean(origCwd)
+				if cleanOrig != "" && (cleanOrig == cleanWS || strings.HasPrefix(cleanOrig, cleanWS+"/")) {
+					cwd = cleanOrig
+				} else {
+					cwd = cleanWS
+				}
+			} else {
+				cwd = origCwd
+			}
+		}
+		if ws == "" {
+			ws = cwd
+		}
+		if sessionID == "" {
+			sessionID = firstNonEmpty(
+				envMap["CAGEY_SESSION_ID"],
+				envMap["ANTIGRAVITY_CONVERSATION_ID"],
+				envMap["CLAUDE_SESSION_ID"],
+				"default",
+			)
+		}
+		if harness == "" {
+			harness = firstNonEmpty(envMap["CAGEY_HARNESS"], "agy")
+		}
+		if toolCallID == "" {
+			toolCallID = envMap["CAGEY_TOOL_CALL_ID"]
+		}
 	}
 
 	prepReq := ipc.PrepareExecRequest{
+		ExecToken:           execToken,
 		SessionID:           sessionID,
 		Harness:             harness,
 		ToolCallID:          toolCallID,
@@ -161,10 +187,34 @@ func Run(ctx context.Context, opts Options) int {
 		return ExitFailClosed
 	}
 
+	if prepResp.SessionID != "" {
+		sessionID = prepResp.SessionID
+	}
+	if prepResp.Harness != "" {
+		harness = prepResp.Harness
+	}
+	if prepResp.ToolCallID != "" {
+		toolCallID = prepResp.ToolCallID
+	}
+	if prepResp.Cwd != "" {
+		cwd = prepResp.Cwd
+	} else if cwd == "" {
+		cwd = prepResp.WorkspacePath
+	}
+	if opts.Cwd == "" && prepResp.WorkspacePath != "" {
+		cleanWS := paths.RealPathClean(prepResp.WorkspacePath)
+		cleanPrepCwd := paths.RealPathClean(cwd)
+		cleanOrig := paths.RealPathClean(origCwd)
+		if cleanPrepCwd == cleanWS && cleanOrig != "" &&
+			(cleanOrig == cleanWS || strings.HasPrefix(cleanOrig, cleanWS+string(filepath.Separator))) {
+			cwd = cleanOrig
+		}
+	}
+
 	childEnv := buildSandboxedEnv(envMap, harness, sessionID, toolCallID, prepResp, opts.DaemonBinary)
 
-	sbArgs := make([]string, 0, 3+len(targetArgv))
-	sbArgs = append(sbArgs, "-f", prepResp.SandboxProfilePath)
+	sbArgs := make([]string, 0, 4+len(targetArgv))
+	sbArgs = append(sbArgs, "-f", prepResp.SandboxProfilePath, "--")
 	sbArgs = append(sbArgs, targetArgv...)
 
 	cmd := exec.CommandContext(ctx, "/usr/bin/sandbox-exec", sbArgs...)
@@ -283,6 +333,12 @@ func EnsureDaemonRunning(ctx context.Context, layout *paths.Layout, daemonBin st
 	return fmt.Errorf("cagey daemon failed to become ready: %w", lastErr)
 }
 
+type rpcRejectionError struct {
+	msg string
+}
+
+func (e *rpcRejectionError) Error() string { return e.msg }
+
 func callPrepareWithAutoStart(
 	ctx context.Context,
 	layout *paths.Layout,
@@ -292,8 +348,14 @@ func callPrepareWithAutoStart(
 ) (ipc.PrepareExecResponse, error) {
 	if out, err := sendPrepareRPC(ctx, adminSock, prepReq); err == nil {
 		return out, nil
-	} else if opts.NoAutoStart || os.Getenv("CAGEY_NO_AUTOSTART") == "1" {
-		return ipc.PrepareExecResponse{}, fmt.Errorf("cannot reach cagey daemon at %s (%w)", adminSock, err)
+	} else {
+		var rej *rpcRejectionError
+		if errors.As(err, &rej) {
+			return ipc.PrepareExecResponse{}, err
+		}
+		if opts.NoAutoStart || os.Getenv("CAGEY_NO_AUTOSTART") == "1" {
+			return ipc.PrepareExecResponse{}, fmt.Errorf("cannot reach cagey daemon at %s (%w)", adminSock, err)
+		}
 	}
 
 	// Auto-start detached `cagey daemon` under `daemon.start.lock`
@@ -309,9 +371,12 @@ func callPrepareWithAutoStart(
 	_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX)
 	defer func() { _ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN) }()
 
-	// Re-check in case another concurrent `cagey exec` just started the daemon!
-	if out, err := sendPrepareRPC(ctx, adminSock, prepReq); err == nil {
-		return out, nil
+	// Re-check status in case another concurrent `cagey exec` just started the daemon!
+	recheckCtx, recheckCancel := context.WithTimeout(ctx, 300*time.Millisecond)
+	_, pingErr := ipc.CallAdmin(recheckCtx, adminSock, ipc.AdminRequest{Type: "status"})
+	recheckCancel()
+	if pingErr == nil {
+		return sendPrepareRPC(ctx, adminSock, prepReq)
 	}
 
 	daemonBin := opts.DaemonBinary
@@ -344,19 +409,26 @@ func callPrepareWithAutoStart(
 
 	deadline := time.Now().Add(3 * time.Second)
 	var lastErr error
+	ready := false
 	for time.Now().Before(deadline) {
-		out, err := sendPrepareRPC(ctx, adminSock, prepReq)
-		if err == nil {
-			return out, nil
+		c, cCancel := context.WithTimeout(ctx, 300*time.Millisecond)
+		_, sErr := ipc.CallAdmin(c, adminSock, ipc.AdminRequest{Type: "status"})
+		cCancel()
+		if sErr == nil {
+			ready = true
+			break
 		}
-		lastErr = err
+		lastErr = sErr
 		time.Sleep(50 * time.Millisecond)
 	}
-	return ipc.PrepareExecResponse{}, fmt.Errorf("cagey daemon failed to become ready on %s within 3s: %v", adminSock, lastErr)
+	if !ready {
+		return ipc.PrepareExecResponse{}, fmt.Errorf("cagey daemon failed to become ready on %s within 3s: %v", adminSock, lastErr)
+	}
+	return sendPrepareRPC(ctx, adminSock, prepReq)
 }
 
 func sendPrepareRPC(ctx context.Context, adminSock string, prepReq ipc.PrepareExecRequest) (ipc.PrepareExecResponse, error) {
-	rpcCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	rpcCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
 	defer cancel()
 	resp, err := ipc.CallAdmin(rpcCtx, adminSock, ipc.AdminRequest{
 		Type:        "prepare_exec",
@@ -366,7 +438,7 @@ func sendPrepareRPC(ctx context.Context, adminSock string, prepReq ipc.PrepareEx
 		return ipc.PrepareExecResponse{}, err
 	}
 	if !resp.OK {
-		return ipc.PrepareExecResponse{}, errors.New(resp.Err)
+		return ipc.PrepareExecResponse{}, &rpcRejectionError{msg: resp.Err}
 	}
 	raw, err := json.Marshal(resp.Data)
 	if err != nil {
@@ -409,8 +481,15 @@ func buildSandboxedEnv(
 	clean["CAGEY_HARNESS"] = harness
 	if toolCallID != "" {
 		clean["CAGEY_TOOL_CALL_ID"] = toolCallID
+	} else {
+		delete(clean, "CAGEY_TOOL_CALL_ID")
 	}
 	clean["CAGEY_WORKSPACE"] = prep.WorkspacePath
+	if prep.ProxyToken != "" {
+		clean["CAGEY_PROXY_TOKEN"] = prep.ProxyToken
+	} else {
+		delete(clean, "CAGEY_PROXY_TOKEN")
+	}
 	clean["TMPDIR"] = prep.SessionTmpDir
 	if prep.SessionTmpDir != "" {
 		clean["TMPPREFIX"] = filepath.Join(prep.SessionTmpDir, "zsh")
@@ -481,7 +560,8 @@ func buildSandboxedEnv(
 func shouldScrubEnvKey(key string) bool {
 	upper := strings.ToUpper(strings.TrimSpace(key))
 	switch upper {
-	case "ANTIGRAVITY_CSRF_TOKEN",
+	case "CAGEY_PROXY_TOKEN",
+		"ANTIGRAVITY_CSRF_TOKEN",
 		"ANTIGRAVITY_LS_ADDRESS",
 		"CLAUDE_CODE_SSE_PORT",
 		"SSH_AUTH_SOCK",

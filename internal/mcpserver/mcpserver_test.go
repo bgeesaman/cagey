@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -20,8 +21,12 @@ import (
 )
 
 func TestSplitMCPModesTwoStageTicketAndCodexUIApproval(t *testing.T) {
-	tmp := t.TempDir()
-	layout, err := paths.NewLayout(filepath.Join(tmp, "cagey-home"))
+	tmp, err := os.MkdirTemp("", "cgmcp1-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(tmp)
+	layout, err := paths.NewLayout(filepath.Join(tmp, "ch"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -33,15 +38,17 @@ func TestSplitMCPModesTwoStageTicketAndCodexUIApproval(t *testing.T) {
 	cfg := paths.DefaultConfig()
 	cfg.Address = "127.0.0.1:0"
 	d, err := daemon.New(daemon.Options{
-		Layout:         layout,
-		ConfigOverride: &cfg,
-		SuperviseUI:    false,
+		Layout:           layout,
+		ConfigOverride:   &cfg,
+		UserHomeOverride: filepath.Join(tmp, "home"),
+		SuperviseUI:      false,
 	})
 	if err != nil {
 		t.Fatalf("daemon.New: %v", err)
 	}
-	if err := d.Start(); err != nil {
-		t.Fatalf("daemon.Start: %v", err)
+	if err := d.IPCServer().Start(); err != nil {
+		_ = d.Close()
+		t.Fatalf("IPCServer.Start: %v", err)
 	}
 	defer d.Close()
 
@@ -375,6 +382,7 @@ func TestSplitMCPModesTwoStageTicketAndCodexUIApproval(t *testing.T) {
 		t.Fatalf("dial ui.sock: %v", err)
 	}
 	defer uiConn.Close()
+	go func() { _, _ = io.Copy(io.Discard, uiConn) }()
 	_, _ = uiConn.Write([]byte(`{"type":"set_project_mode","workspacePath":` + mustJSONString(ws) + `,"mode":"bypass","bypassMinutes":999}` + "\n"))
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
@@ -392,7 +400,8 @@ func TestSplitMCPModesTwoStageTicketAndCodexUIApproval(t *testing.T) {
 		t.Fatalf("expected project bypass active via ui.sock, got %s", eff)
 	}
 	_, _ = uiConn.Write([]byte(`{"type":"set_project_mode","workspacePath":` + mustJSONString(ws) + `,"mode":"end_bypass"}` + "\n"))
-	for time.Now().Before(time.Now().Add(2 * time.Second)) {
+	endDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(endDeadline) {
 		if _, eff, _ := d.TrustEngine().ProjectModeStatus(ws); eff == trust.ProjectModeSteady {
 			break
 		}

@@ -44,6 +44,14 @@ type CredentialInterceptor interface {
 	ApplyUpstreamCredentials(ctx context.Context, sessionID, workspacePath, host string, outReq *http.Request, fullBody []byte, bodyComplete bool) (bindingLabel string, newBody []byte, err error)
 }
 
+// ProxyTokenBinding holds authoritative session and workspace attribution bound to a daemon-minted proxy token.
+type ProxyTokenBinding struct {
+	SessionKey    string
+	SessionID     string
+	Harness       string
+	WorkspacePath string
+}
+
 // ConnAttribution holds resolved session, workspace, harness, and OS process attribution for a proxy connection.
 type ConnAttribution struct {
 	Harness        string
@@ -51,6 +59,7 @@ type ConnAttribution struct {
 	ConversationID string
 	WorkspacePath  string
 	ToolCallID     string
+	TokenBound     bool
 	Proc           *procinfo.ClientProcessInfo
 }
 
@@ -73,6 +82,8 @@ type Options struct {
 	OnMetadataDiscovery MetadataDiscoveryFunc
 }
 
+const maxProxyTokens = 4096
+
 type Server struct {
 	cfg                paths.Config
 	authority          *ca.Authority
@@ -87,6 +98,10 @@ type Server struct {
 	upstreamTLSConfig  *tls.Config
 	upstreamTransport  *http.Transport
 	onMetadataDiscover MetadataDiscoveryFunc
+
+	tokenMu         sync.RWMutex
+	proxyTokens     map[string]ProxyTokenBinding
+	proxyTokenOrder []string
 
 	mu       sync.Mutex
 	ln       net.Listener
@@ -141,8 +156,67 @@ func NewServer(opts Options) (*Server, error) {
 		upstreamTLSConfig:  upTLS,
 		upstreamTransport:  tr,
 		onMetadataDiscover: opts.OnMetadataDiscovery,
+		proxyTokens:        make(map[string]ProxyTokenBinding),
 		closedCh:           make(chan struct{}),
 	}, nil
+}
+
+// RegisterProxyToken registers a daemon-minted per-session token binding authoritative workspace & session attribution.
+func (s *Server) RegisterProxyToken(token string, b ProxyTokenBinding) {
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return
+	}
+	b.WorkspacePath = paths.RealPathClean(b.WorkspacePath)
+	b.Harness = strings.TrimSpace(b.Harness)
+	b.SessionID = strings.TrimSpace(b.SessionID)
+	b.SessionKey = strings.TrimSpace(b.SessionKey)
+
+	s.tokenMu.Lock()
+	if s.proxyTokens == nil {
+		s.proxyTokens = make(map[string]ProxyTokenBinding)
+	}
+	if _, exists := s.proxyTokens[token]; exists {
+		for i, k := range s.proxyTokenOrder {
+			if k == token {
+				copy(s.proxyTokenOrder[i:], s.proxyTokenOrder[i+1:])
+				s.proxyTokenOrder[len(s.proxyTokenOrder)-1] = token
+				break
+			}
+		}
+	} else {
+		for len(s.proxyTokens) >= maxProxyTokens && len(s.proxyTokenOrder) > 0 {
+			oldest := s.proxyTokenOrder[0]
+			copy(s.proxyTokenOrder, s.proxyTokenOrder[1:])
+			last := len(s.proxyTokenOrder) - 1
+			s.proxyTokenOrder[last] = ""
+			s.proxyTokenOrder = s.proxyTokenOrder[:last]
+			delete(s.proxyTokens, oldest)
+		}
+		s.proxyTokenOrder = append(s.proxyTokenOrder, token)
+	}
+	s.proxyTokens[token] = b
+	s.tokenMu.Unlock()
+}
+
+// LookupProxyToken looks up a previously registered proxy token.
+func (s *Server) LookupProxyToken(token string) (ProxyTokenBinding, bool) {
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return ProxyTokenBinding{}, false
+	}
+	s.tokenMu.RLock()
+	b, ok := s.proxyTokens[token]
+	s.tokenMu.RUnlock()
+	return b, ok
+}
+
+// HasRegisteredProxyTokens reports whether any daemon-minted proxy tokens have been registered on this server.
+func (s *Server) HasRegisteredProxyTokens() bool {
+	s.tokenMu.RLock()
+	n := len(s.proxyTokens)
+	s.tokenMu.RUnlock()
+	return n > 0
 }
 
 func (s *Server) SetCredentialInterceptor(ci CredentialInterceptor) {
@@ -260,6 +334,25 @@ func (s *Server) acceptLoop(ln net.Listener) {
 	}
 }
 
+func bindAttributionFromToken(base ConnAttribution, b ProxyTokenBinding) ConnAttribution {
+	base.TokenBound = true
+	if b.Harness != "" {
+		base.Harness = b.Harness
+	} else if base.Harness == "" {
+		base.Harness = "agy"
+	}
+	base.ConversationID = b.SessionID
+	base.WorkspacePath = b.WorkspacePath
+	if b.SessionKey != "" {
+		base.SessionKey = b.SessionKey
+	} else if b.SessionID != "" {
+		base.SessionKey = fmt.Sprintf("%s:conv:%s", base.Harness, b.SessionID)
+	} else {
+		base.SessionKey = fmt.Sprintf("%s:default", base.Harness)
+	}
+	return base
+}
+
 func (s *Server) resolveAttribution(conn net.Conn, dstPort uint16) ConnAttribution {
 	attr := ConnAttribution{
 		Harness: "agy",
@@ -268,30 +361,87 @@ func (s *Server) resolveAttribution(conn net.Conn, dstPort uint16) ConnAttributi
 	if ta, ok := conn.RemoteAddr().(*net.TCPAddr); ok {
 		srcPort = uint16(ta.Port)
 	}
+	var info *procinfo.ClientProcessInfo
 	if srcPort > 0 && dstPort > 0 && s.resolver != nil {
-		if info, err := s.resolver.ResolveLoopbackClient(srcPort, dstPort); err == nil && info != nil {
+		if resolved, err := s.resolver.ResolveLoopbackClient(srcPort, dstPort); err == nil && resolved != nil {
+			info = resolved
 			attr.Proc = info
-			if info.CageyHarness != "" {
-				attr.Harness = info.CageyHarness
-			}
-			if info.CageySessionID != "" {
-				attr.ConversationID = info.CageySessionID
-			} else if info.AgyConversationID != "" {
-				attr.ConversationID = info.AgyConversationID
-			}
-			if info.CageyToolCallID != "" {
-				attr.ToolCallID = info.CageyToolCallID
-			} else if info.AgyToolCallID != "" {
-				attr.ToolCallID = info.AgyToolCallID
-			}
-			if info.CageyWorkspace != "" {
-				attr.WorkspacePath = paths.RealPathClean(info.CageyWorkspace)
-			} else if info.Cwd != "" {
-				attr.WorkspacePath = paths.RealPathClean(info.Cwd)
-			}
 			if s.onMetadataDiscover != nil && info.AgyLSAddress != "" && info.AgyCSRFToken != "" {
-				s.onMetadataDiscover(attr.ConversationID, info.AgyLSAddress, info.AgyCSRFToken)
+				conv := info.CageySessionID
+				if conv == "" {
+					conv = info.AgyConversationID
+				}
+				s.onMetadataDiscover(conv, info.AgyLSAddress, info.AgyCSRFToken)
 			}
+		}
+	}
+
+	if info != nil && info.CageyProxyToken != "" {
+		if b, ok := s.LookupProxyToken(info.CageyProxyToken); ok {
+			attr = bindAttributionFromToken(attr, b)
+			explicitTC := info.CageyToolCallID
+			if explicitTC == "" {
+				explicitTC = info.AgyToolCallID
+			}
+			if matched := s.correlator.Match(explicitTC, attr.ConversationID, info.Cwd); matched != nil &&
+				matched.WorkspacePath == attr.WorkspacePath &&
+				(matched.SessionKey == "" || attr.SessionKey == "" || matched.SessionKey == attr.SessionKey) {
+				attr.ToolCallID = matched.ToolCallID
+			}
+			return attr
+		}
+	}
+
+	if s.HasRegisteredProxyTokens() {
+		// Proxy tokens are active, and the connecting process did not present a valid CAGEY_PROXY_TOKEN
+		// (e.g., Apple SIP-protected binaries like /usr/bin/curl or /usr/bin/git where KERN_PROCARGS2
+		// cannot read envp). NEVER trust unverified CAGEY_WORKSPACE / CAGEY_SESSION_ID env vars,
+		// and ONLY attribute session/tool_call_id from kernel-verified PROC_PIDVNODEPATHINFO cwd when
+		// all matching active tool calls unambiguously belong to a single session.
+		if info != nil && info.Cwd != "" {
+			matched, ambiguousWS := s.correlator.MatchByCwdUnambiguous(info.Cwd)
+			if matched != nil && matched.WorkspacePath != "" {
+				attr.ToolCallID = matched.ToolCallID
+				attr.ConversationID = matched.ConversationID
+				if matched.Harness != "" {
+					attr.Harness = matched.Harness
+				}
+				attr.WorkspacePath = matched.WorkspacePath
+				if matched.SessionKey != "" {
+					attr.SessionKey = matched.SessionKey
+				} else if matched.ConversationID != "" {
+					attr.SessionKey = fmt.Sprintf("%s:conv:%s", attr.Harness, matched.ConversationID)
+				}
+				return attr
+			}
+			if ambiguousWS != "" {
+				attr.WorkspacePath = ambiguousWS
+				attr.SessionKey = "agy:ambiguous-cwd"
+				return attr
+			}
+		}
+		attr.SessionKey = "agy:unverified"
+		return attr
+	}
+
+	if info != nil {
+		if info.CageyHarness != "" {
+			attr.Harness = info.CageyHarness
+		}
+		if info.CageySessionID != "" {
+			attr.ConversationID = info.CageySessionID
+		} else if info.AgyConversationID != "" {
+			attr.ConversationID = info.AgyConversationID
+		}
+		if info.CageyToolCallID != "" {
+			attr.ToolCallID = info.CageyToolCallID
+		} else if info.AgyToolCallID != "" {
+			attr.ToolCallID = info.AgyToolCallID
+		}
+		if info.CageyWorkspace != "" {
+			attr.WorkspacePath = paths.RealPathClean(info.CageyWorkspace)
+		} else if info.Cwd != "" {
+			attr.WorkspacePath = paths.RealPathClean(info.Cwd)
 		}
 	}
 
@@ -334,7 +484,20 @@ func (s *Server) resolveAttribution(conn net.Conn, dstPort uint16) ConnAttributi
 }
 
 func (s *Server) applyHeaderAttributionOverrides(req *http.Request, base ConnAttribution) ConnAttribution {
-	// Used by `cagey ssh-proxy` or explicit internal loopback helpers on localhost
+	hdrTok := strings.TrimSpace(req.Header.Get("X-Cagey-Proxy-Token"))
+	req.Header.Del("X-Cagey-Proxy-Token")
+
+	if !base.TokenBound && hdrTok != "" {
+		if b, ok := s.LookupProxyToken(hdrTok); ok {
+			return bindAttributionFromToken(base, b)
+		}
+	}
+	if base.TokenBound || s.HasRegisteredProxyTokens() {
+		// Authoritative token binding is active (or required): ignore untrusted X-Cagey-Workspace / X-Cagey-Session headers.
+		return base
+	}
+
+	// Standalone unit-test fallback when no proxy tokens are registered on the server.
 	if sess := strings.TrimSpace(req.Header.Get("X-Cagey-Session")); sess != "" {
 		base.ConversationID = sess
 		if h := strings.TrimSpace(req.Header.Get("X-Cagey-Harness")); h != "" {
@@ -356,6 +519,19 @@ func (s *Server) refreshAttributionForRequest(base ConnAttribution) ConnAttribut
 		if explicitTC == "" {
 			explicitTC = base.Proc.AgyToolCallID
 		}
+	}
+	if base.TokenBound {
+		if matched := s.correlator.Match(explicitTC, base.ConversationID, procCwd); matched != nil &&
+			matched.WorkspacePath == base.WorkspacePath &&
+			(matched.SessionKey == "" || base.SessionKey == "" || matched.SessionKey == base.SessionKey) {
+			if explicitTC == "" {
+				base.ToolCallID = matched.ToolCallID
+			}
+		}
+		return base
+	}
+	if s.HasRegisteredProxyTokens() {
+		return base
 	}
 	if matched := s.correlator.Match(explicitTC, base.ConversationID, procCwd); matched != nil {
 		if explicitTC == "" {
@@ -577,6 +753,7 @@ func (s *Server) handleHTTPRequest(
 	tunnelPort int,
 	attr ConnAttribution,
 ) (keepOpen bool) {
+	attr = s.applyHeaderAttributionOverrides(req, attr)
 	start := time.Now()
 	maxBody := s.cfg.Logging.MaxBodyBytes
 	maxWireTap := maxBody*2 + 65536
@@ -954,6 +1131,7 @@ func (s *Server) handleWebSocketUpgrade(
 	reqClone.URL.Host = ""
 	reqClone.Header.Del("Proxy-Authorization")
 	reqClone.Header.Del("Proxy-Connection")
+	stripInternalCageyHeaders(reqClone.Header)
 
 	if err := reqClone.Write(upConn); err != nil {
 		writeBadGateway(clientConn, err)
@@ -1103,9 +1281,18 @@ func writeBadGateway(w io.Writer, err error) {
 	_, _ = io.WriteString(w, resp)
 }
 
+func stripInternalCageyHeaders(h http.Header) {
+	for k := range h {
+		if strings.HasPrefix(strings.ToLower(k), "x-cagey-") {
+			h.Del(k)
+		}
+	}
+}
+
 func copyProxyHeaders(dst, src http.Header) {
 	for k, vals := range src {
-		if strings.EqualFold(k, "Proxy-Authorization") || strings.EqualFold(k, "Proxy-Connection") {
+		if strings.EqualFold(k, "Proxy-Authorization") || strings.EqualFold(k, "Proxy-Connection") ||
+			strings.HasPrefix(strings.ToLower(k), "x-cagey-") {
 			continue
 		}
 		for _, v := range vals {

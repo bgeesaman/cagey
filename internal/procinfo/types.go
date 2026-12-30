@@ -12,6 +12,7 @@ type ClientProcessInfo struct {
 	CageyHarness      string   `json:"cageyHarness,omitempty"`
 	CageyToolCallID   string   `json:"cageyToolCallId,omitempty"`
 	CageyWorkspace    string   `json:"cageyWorkspace,omitempty"`
+	CageyProxyToken   string   `json:"-"` // in-memory only; NEVER serialize or log to SQLite
 	AgyConversationID string   `json:"agyConversationId,omitempty"`
 	AgyRootConvID     string   `json:"agyRootConversationId,omitempty"`
 	AgyToolCallID     string   `json:"agyToolCallId,omitempty"`

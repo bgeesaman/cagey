@@ -93,7 +93,7 @@ Any rule addition or removal submitted via `propose_rule` enters a pending queue
 
 You will rarely invoke these directly; `cagey` wires them into agent hooks and environment shims automatically:
 
-- **`cagey exec`**: Compiles a session's `sandbox.sb` profile, sets proxy and CA environment variables, projects bound placeholder credentials, and runs a command under `/usr/bin/sandbox-exec`.
+- **`cagey exec`** (and **`cagey -c '<cmd>' [-x <token>]`**): Compiles a session's `sandbox.sb` profile, sets proxy and CA environment variables, projects bound placeholder credentials, and runs a command under `/usr/bin/sandbox-exec`.
 - **`cagey hook`**: `PreToolUse` / `PostToolUse` JSON handler invoked by Claude Code, Codex CLI, and Antigravity CLI.
 - **`cagey ssh-proxy`**: `GIT_SSH_COMMAND` helper that tunnels approved SSH connections through `cagey daemon`.
 - **`cagey mcp`**: Stdio MCP server exposing the five `request_*` permission tools to coding sessions.

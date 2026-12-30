@@ -228,7 +228,7 @@ func (s *Server) handleRequest(ctx context.Context, req rpcRequest) rpcResponse 
 				},
 				"serverInfo": map[string]any{
 					"name":    srvName,
-					"version": "0.2.0",
+					"version": "0.3.0",
 				},
 			},
 		}
@@ -723,7 +723,7 @@ func (s *Server) executeHostCommandTool(
 		_ = s.registerPreToolTicket(ctx, "request_host_command", argsHash)
 	}
 
-	execCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	execCtx, cancel := context.WithTimeout(ctx, 300*time.Second)
 	defer cancel()
 	resp, err := ipc.CallAdmin(execCtx, s.layout.AdminSockPath, ipc.AdminRequest{
 		Type: "execute_host_command",
@@ -851,7 +851,7 @@ func (s *Server) checkLockdown(ctx context.Context, ws string) (bool, string) {
 
 func (s *Server) promptViaDaemon(ctx context.Context, ws string, payload ipc.GenericPromptPayload) (bool, string, *trust.Rule, error) {
 	_ = execbox.EnsureDaemonRunning(ctx, s.layout, "")
-	pCtx, cancel := context.WithTimeout(ctx, 35*time.Second)
+	pCtx, cancel := context.WithTimeout(ctx, 230*time.Second)
 	defer cancel()
 	if payload.ToolName == "request_host_command" && payload.GitContext == "" {
 		payload.GitContext = daemon.CollectGitContextSummary(ws)

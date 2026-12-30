@@ -7,7 +7,7 @@
           {
             "type": "command",
             "command": "cagey hook --harness=agy",
-            "timeout": 60
+            "timeout": 240
           }
         ]
       }

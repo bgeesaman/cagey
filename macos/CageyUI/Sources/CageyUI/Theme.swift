@@ -314,7 +314,7 @@ public enum AGToolIcon {
         case "ask_question", "notify_user":
             return "questionmark.bubble"
         case "invoke_subagent", "define_subagent", "manage_subagents", "swarm", "run_workflow", "task":
-            return "arrow.triangle.branch"
+            return "arrow.turn.down.right"
         case "send_message":
             return "paperplane"
         case "manage_task", "command_status":

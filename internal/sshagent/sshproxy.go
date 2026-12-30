@@ -16,15 +16,16 @@ import (
 )
 
 type ProxyTunnelOptions struct {
-	ProxyAddr string // optional; defaults to HTTPS_PROXY / HTTP_PROXY / 127.0.0.1:11111
-	SessionID string
-	Harness   string
-	Workspace string
-	Host      string
-	Port      int
-	Stdin     io.Reader
-	Stdout    io.Writer
-	Stderr    io.Writer
+	ProxyAddr  string // optional; defaults to HTTPS_PROXY / HTTP_PROXY / 127.0.0.1:11111
+	SessionID  string
+	Harness    string
+	Workspace  string
+	ProxyToken string // optional; defaults to CAGEY_PROXY_TOKEN env
+	Host       string
+	Port       int
+	Stdin      io.Reader
+	Stdout     io.Writer
+	Stderr     io.Writer
 }
 
 // RunSSHProxy implements `cagey ssh-proxy --session <id> <host> <port>`, tunneling OpenSSH's
@@ -51,6 +52,10 @@ func RunSSHProxy(opts ProxyTunnelOptions) error {
 	if workspace == "" {
 		workspace = strings.TrimSpace(os.Getenv("CAGEY_WORKSPACE"))
 	}
+	proxyToken := strings.TrimSpace(opts.ProxyToken)
+	if proxyToken == "" {
+		proxyToken = strings.TrimSpace(os.Getenv("CAGEY_PROXY_TOKEN"))
+	}
 
 	conn, err := net.DialTimeout("tcp", proxyAddr, 10*time.Second)
 	if err != nil {
@@ -63,6 +68,9 @@ func RunSSHProxy(opts ProxyTunnelOptions) error {
 	fmt.Fprintf(&reqBuf, "CONNECT %s HTTP/1.1\r\n", target)
 	fmt.Fprintf(&reqBuf, "Host: %s\r\n", target)
 	reqBuf.WriteString("X-Cagey-Proto: ssh\r\n")
+	if proxyToken != "" {
+		fmt.Fprintf(&reqBuf, "X-Cagey-Proxy-Token: %s\r\n", sanitizeHeader(proxyToken))
+	}
 	if sessionID != "" {
 		fmt.Fprintf(&reqBuf, "X-Cagey-Session: %s\r\n", sanitizeHeader(sessionID))
 	}

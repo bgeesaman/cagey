@@ -137,6 +137,7 @@ func VerifyPeerUID(conn net.Conn) error {
 
 // PrepareExecRequest asks `cagey daemon` to compile/refresh `sandbox.sb` and mint synthetic creds for `cagey exec`.
 type PrepareExecRequest struct {
+	ExecToken           string `json:"execToken,omitempty"`
 	SessionID           string `json:"sessionId"`
 	Harness             string `json:"harness"`
 	ToolCallID          string `json:"toolCallId,omitempty"`
@@ -150,7 +151,10 @@ type PrepareExecRequest struct {
 // PrepareExecResponse returns all paths & synthetic environment variables needed by `cagey exec`.
 type PrepareExecResponse struct {
 	SessionID          string            `json:"sessionId"`
+	Harness            string            `json:"harness,omitempty"`
+	ToolCallID         string            `json:"toolCallId,omitempty"`
 	WorkspacePath      string            `json:"workspacePath"`
+	Cwd                string            `json:"cwd,omitempty"`
 	SandboxProfilePath string            `json:"sandboxProfilePath"`
 	SessionTmpDir      string            `json:"sessionTmpDir"`
 	SessionPublicDir   string            `json:"sessionPublicDir"`
@@ -158,16 +162,18 @@ type PrepareExecResponse struct {
 	CABundlePath       string            `json:"caBundlePath"`
 	SSHAgentSockPath   string            `json:"sshAgentSockPath"`
 	HasLocalhostGrant  bool              `json:"hasLocalhostGrant"`
+	ProxyToken         string            `json:"proxyToken,omitempty"`
 	SyntheticEnv       map[string]string `json:"syntheticEnv,omitempty"`
 }
 
 type HookPreEvent struct {
-	Record              store.ToolCallRecord `json:"record"`
-	LSAddress           string               `json:"lsAddress,omitempty"`
-	CSRFToken           string               `json:"csrfToken,omitempty"`
-	RegisterTicketKey   string               `json:"registerTicketKey,omitempty"`
-	TicketToolName      string               `json:"ticketToolName,omitempty"`
-	TicketArgsHash      string               `json:"ticketArgsHash,omitempty"`
+	Record            store.ToolCallRecord `json:"record"`
+	ExecToken         string               `json:"execToken,omitempty"`
+	LSAddress         string               `json:"lsAddress,omitempty"`
+	CSRFToken         string               `json:"csrfToken,omitempty"`
+	RegisterTicketKey string               `json:"registerTicketKey,omitempty"`
+	TicketToolName    string               `json:"ticketToolName,omitempty"`
+	TicketArgsHash    string               `json:"ticketArgsHash,omitempty"`
 }
 
 type HookPostEvent struct {
@@ -244,6 +250,12 @@ type DaemonController interface {
 	ExecuteHostCommand(ctx context.Context, req ExecuteHostCommandRequest) (ExecuteHostCommandResponse, error)
 	ApproveProposal(ctx context.Context, proposalID string, approve bool) error
 	TriggerConversationSync(ctx context.Context, force bool)
+}
+
+// HookPreTokenController is implemented by *daemon.Daemon so hook_pre_tool explicitly reports
+// whether a per-call execToken was accepted and persisted (distinguishing new daemons from v0.2.0).
+type HookPreTokenController interface {
+	HandleHookPreWithTokenStatus(ctx context.Context, ev HookPreEvent) (bool, error)
 }
 
 type AdminRequest struct {
@@ -617,21 +629,57 @@ func (s *Server) handleAdminConn(conn net.Conn) {
 			_ = enc.Encode(AdminResponse{OK: false, Err: "invalid json: " + err.Error()})
 			continue
 		}
-		resp := s.dispatchAdmin(req)
+		isBlockingPrompt := req.Type == "request_generic_approval" || req.Type == "execute_host_command"
+		resp := s.dispatchAdminWithConn(conn, req, isBlockingPrompt)
 		if err := enc.Encode(resp); err != nil {
+			return
+		}
+		if isBlockingPrompt {
+			// CallAdmin uses 1 connection per RPC; return cleanly after completing a blocking prompt RPC.
 			return
 		}
 	}
 }
 
 func (s *Server) dispatchAdmin(req AdminRequest) AdminResponse {
+	return s.dispatchAdminWithConn(nil, req, false)
+}
+
+func (s *Server) dispatchAdminWithConn(conn net.Conn, req AdminRequest, cancelOnDisconnect bool) AdminResponse {
 	// Long timeout for synchronous approval RPCs; fast timeout for regular admin calls
 	timeout := 5 * time.Second
-	if req.Type == "request_generic_approval" || req.Type == "execute_host_command" {
-		timeout = 60 * time.Second
+	switch req.Type {
+	case "request_generic_approval":
+		timeout = 230 * time.Second
+	case "execute_host_command":
+		timeout = 300 * time.Second
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
+
+	if cancelOnDisconnect && conn != nil {
+		doneCh := make(chan struct{})
+		watchDone := make(chan struct{})
+		go func() {
+			defer close(watchDone)
+			var one [1]byte
+			_, err := conn.Read(one[:])
+			select {
+			case <-doneCh:
+				return
+			default:
+				if err != nil {
+					cancel()
+				}
+			}
+		}()
+		defer func() {
+			close(doneCh)
+			_ = conn.SetReadDeadline(time.Now())
+			<-watchDone
+			_ = conn.SetReadDeadline(time.Time{})
+		}()
+	}
 
 	switch req.Type {
 	case "status":
@@ -966,6 +1014,13 @@ func (s *Server) dispatchAdmin(req AdminRequest) AdminResponse {
 	case "hook_pre_tool":
 		if req.HookPre == nil {
 			return AdminResponse{OK: false, Err: "missing hookPre"}
+		}
+		if tc, ok := s.ctrl.(HookPreTokenController); ok {
+			registered, err := tc.HandleHookPreWithTokenStatus(ctx, *req.HookPre)
+			if err != nil {
+				return AdminResponse{OK: false, Err: err.Error()}
+			}
+			return AdminResponse{OK: true, Data: map[string]any{"execTokenRegistered": registered}}
 		}
 		if err := s.ctrl.HandleHookPre(ctx, *req.HookPre); err != nil {
 			return AdminResponse{OK: false, Err: err.Error()}

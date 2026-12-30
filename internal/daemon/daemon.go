@@ -3,7 +3,9 @@ package daemon
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/x509"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -47,6 +49,20 @@ type SSHAgentCoordinator interface {
 	Close() error
 }
 
+const (
+	maxExecTickets        = 4096
+	maxSessionProxyTokens = 4096
+)
+
+type execTicket struct {
+	SessionKey    string
+	Harness       string
+	SessionID     string
+	ToolCallID    string
+	WorkspacePath string
+	Cwd           string
+}
+
 type activeSessionState struct {
 	SessionID           string
 	Harness             string
@@ -86,10 +102,15 @@ type Daemon struct {
 	cageyBinPath    string
 	userHome        string
 
-	sessMu         sync.Mutex
-	activeSessions map[string]activeSessionState
-	controlPorts   map[int]struct{}
-	cfgMu          sync.Mutex
+	sessMu                 sync.Mutex
+	activeSessions         map[string]activeSessionState
+	sessionProxyTokens     map[string]string
+	sessionProxyTokenOrder []string
+	controlPorts           map[int]struct{}
+	cfgMu           sync.Mutex
+	execMu          sync.Mutex
+	execTickets     map[string]execTicket
+	execTicketOrder []string
 
 	stopCh   chan struct{}
 	closeOne sync.Once
@@ -160,8 +181,10 @@ func New(opts Options) (*Daemon, error) {
 		credProjector:  opts.CredProjector,
 		cageyBinPath:   cageyBin,
 		userHome:       opts.UserHomeOverride,
-		activeSessions: make(map[string]activeSessionState),
-		controlPorts:   make(map[int]struct{}),
+		activeSessions:     make(map[string]activeSessionState),
+		sessionProxyTokens: make(map[string]string),
+		controlPorts:       make(map[int]struct{}),
+		execTickets:    make(map[string]execTicket),
 		stopCh:         make(chan struct{}),
 	}
 
@@ -201,6 +224,7 @@ func New(opts Options) (*Daemon, error) {
 			},
 		},
 	)
+	d.approvalMgr.SetToolTimeout(time.Duration(cfg.Approval.ToolTimeoutSeconds) * time.Second)
 
 	d.ipcSrv = ipc.NewServer(layout.AdminSockPath, layout.UISockPath, d)
 
@@ -284,6 +308,7 @@ func (d *Daemon) Start() error {
 	_ = paths.WritePrivateFile(d.layout.DaemonPIDPath, []byte(strconv.Itoa(os.Getpid())+"\n"))
 
 	harness.RefreshExistingPiExtensions(d.cageyBinPath, d.userHome)
+	harness.RefreshExistingHookTimeouts(d.userHome)
 
 	if d.uiSup != nil {
 		d.uiSup.Start()
@@ -474,9 +499,157 @@ func (d *Daemon) ReloadConfigIgnoredHarnesses() {
 	}
 }
 
+func (d *Daemon) compactExecTicketOrderLocked() {
+	if len(d.execTicketOrder) < 2*maxExecTickets {
+		return
+	}
+	live := make([]string, 0, len(d.execTickets))
+	for _, tok := range d.execTicketOrder {
+		if _, ok := d.execTickets[tok]; ok {
+			live = append(live, tok)
+		}
+	}
+	d.execTicketOrder = live
+}
+
+func (d *Daemon) storeExecTicket(token string, t execTicket) {
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return
+	}
+	d.execMu.Lock()
+	defer d.execMu.Unlock()
+	if _, exists := d.execTickets[token]; !exists {
+		for len(d.execTickets) >= maxExecTickets && len(d.execTicketOrder) > 0 {
+			oldest := d.execTicketOrder[0]
+			d.execTicketOrder[0] = ""
+			d.execTicketOrder = d.execTicketOrder[1:]
+			delete(d.execTickets, oldest)
+		}
+		d.execTicketOrder = append(d.execTicketOrder, token)
+	}
+	d.execTickets[token] = t
+	d.compactExecTicketOrderLocked()
+}
+
+func (d *Daemon) takeExecTicket(token string) (execTicket, bool) {
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return execTicket{}, false
+	}
+	d.execMu.Lock()
+	defer d.execMu.Unlock()
+	t, ok := d.execTickets[token]
+	if ok {
+		delete(d.execTickets, token)
+		d.compactExecTicketOrderLocked()
+	}
+	return t, ok
+}
+
+func (d *Daemon) dropExecTicketsByToolCall(sessionKey, toolCallID string) {
+	toolCallID = strings.TrimSpace(toolCallID)
+	sessionKey = strings.TrimSpace(sessionKey)
+	if toolCallID == "" {
+		return
+	}
+	scopedID := store.ScopedToolCallID(sessionKey, toolCallID)
+	d.execMu.Lock()
+	defer d.execMu.Unlock()
+	for tok, t := range d.execTickets {
+		if sessionKey != "" && t.SessionKey != "" && t.SessionKey != sessionKey {
+			continue
+		}
+		if t.ToolCallID == toolCallID || (scopedID != "" && t.ToolCallID == scopedID) {
+			delete(d.execTickets, tok)
+		}
+	}
+	d.compactExecTicketOrderLocked()
+}
+
 // PrepareExec compiles or refreshes `convs/<session-id>/sandbox.sb`, prepares synthetic credentials
 // and filtered ssh-agent socket, and returns the execution configuration to `cagey exec`.
 func (d *Daemon) PrepareExec(ctx context.Context, req ipc.PrepareExecRequest) (ipc.PrepareExecResponse, error) {
+	var resolvedSessionKey string
+	if tok := strings.TrimSpace(req.ExecToken); tok != "" {
+		t, ok := d.takeExecTicket(tok)
+		if ok {
+			consumed, err := d.store.ConsumeExecTokenFast(ctx, tok)
+			if err != nil {
+				return ipc.PrepareExecResponse{}, fmt.Errorf("consume cagey exec token %q: %w", tok, err)
+			}
+			if !consumed {
+				return ipc.PrepareExecResponse{}, fmt.Errorf("unknown, expired, or already-consumed cagey exec token %q (fail-closed)", tok)
+			}
+		} else {
+			rec, found, err := d.store.ConsumeExecToken(ctx, tok)
+			if err != nil {
+				return ipc.PrepareExecResponse{}, fmt.Errorf("lookup cagey exec token %q: %w", tok, err)
+			}
+			if !found || rec == nil {
+				return ipc.PrepareExecResponse{}, fmt.Errorf("unknown or already-consumed cagey exec token %q (fail-closed)", tok)
+			}
+			t = execTicket{
+				SessionKey:    rec.SessionKey,
+				Harness:       rec.Harness,
+				SessionID:     rec.ConversationID,
+				ToolCallID:    rec.ToolCallID,
+				WorkspacePath: rec.WorkspacePath,
+				Cwd:           rec.Cwd,
+			}
+		}
+
+		tHarness := strings.TrimSpace(t.Harness)
+		tSess := strings.TrimSpace(t.SessionID)
+		tTC := strings.TrimSpace(t.ToolCallID)
+		tWS := paths.RealPathClean(t.WorkspacePath)
+		tCwd := paths.RealPathClean(t.Cwd)
+
+		if tWS == "" {
+			return ipc.PrepareExecResponse{}, fmt.Errorf("exec token %q has empty workspace attribution (fail-closed)", tok)
+		}
+
+		if reqH := strings.TrimSpace(req.Harness); reqH != "" && tHarness != "" && reqH != tHarness {
+			return ipc.PrepareExecResponse{}, fmt.Errorf("exec token attribution mismatch on harness (%q != %q) (fail-closed)", reqH, tHarness)
+		}
+		if reqS := strings.TrimSpace(req.SessionID); reqS != "" {
+			if tSess != "" && reqS != tSess {
+				return ipc.PrepareExecResponse{}, fmt.Errorf("exec token attribution mismatch on session (%q != %q) (fail-closed)", reqS, tSess)
+			}
+			if tSess == "" && reqS != "default" {
+				return ipc.PrepareExecResponse{}, fmt.Errorf("exec token attribution mismatch on session (%q != \"default\") (fail-closed)", reqS)
+			}
+		}
+		if reqTC := strings.TrimSpace(req.ToolCallID); reqTC != "" && tTC != "" && reqTC != tTC && store.ScopedToolCallID(t.SessionKey, reqTC) != tTC {
+			return ipc.PrepareExecResponse{}, fmt.Errorf("exec token attribution mismatch on toolCallId (%q != %q) (fail-closed)", reqTC, tTC)
+		}
+		if reqWS := paths.RealPathClean(req.WorkspacePath); reqWS != "" && tWS != "" && reqWS != tWS {
+			return ipc.PrepareExecResponse{}, fmt.Errorf("exec token attribution mismatch on workspacePath (%q != %q) (fail-closed)", reqWS, tWS)
+		}
+		if reqCwd := paths.RealPathClean(req.Cwd); reqCwd != "" && tCwd != "" && reqCwd != tCwd {
+			return ipc.PrepareExecResponse{}, fmt.Errorf("exec token attribution mismatch on cwd (%q != %q) (fail-closed)", reqCwd, tCwd)
+		}
+
+		if tHarness != "" {
+			req.Harness = tHarness
+		}
+		if tSess != "" {
+			req.SessionID = tSess
+		} else {
+			req.SessionID = "default"
+		}
+		if tTC != "" {
+			req.ToolCallID = tTC
+		}
+		if tWS != "" {
+			req.WorkspacePath = tWS
+		}
+		if tCwd != "" {
+			req.Cwd = tCwd
+		}
+		resolvedSessionKey = strings.TrimSpace(t.SessionKey)
+	}
+
 	sessionID := strings.TrimSpace(req.SessionID)
 	if sessionID == "" {
 		sessionID = "default"
@@ -492,8 +665,15 @@ func (d *Daemon) PrepareExec(ctx context.Context, req ipc.PrepareExecRequest) (i
 	if ws == "" {
 		return ipc.PrepareExecResponse{}, errors.New("workspacePath or cwd is required for cagey exec")
 	}
+	execCwd := paths.RealPathClean(req.Cwd)
+	if execCwd == "" {
+		execCwd = ws
+	}
 
-	sessionKey := fmt.Sprintf("%s:conv:%s", harnessName, sessionID)
+	sessionKey := resolvedSessionKey
+	if sessionKey == "" {
+		sessionKey = fmt.Sprintf("%s:conv:%s", harnessName, sessionID)
+	}
 	_ = d.store.UpsertSession(ctx, store.SessionUpsert{
 		SessionKey:     sessionKey,
 		Harness:        harnessName,
@@ -540,10 +720,6 @@ func (d *Daemon) PrepareExec(ctx context.Context, req ipc.PrepareExecRequest) (i
 	d.sessMu.Unlock()
 
 	if d.correlator != nil {
-		execCwd := paths.RealPathClean(req.Cwd)
-		if execCwd == "" {
-			execCwd = ws
-		}
 		d.correlator.Start(req.ToolCallID, sessionKey, sessionID, harnessName, ws, execCwd, "exec")
 	}
 
@@ -566,13 +742,14 @@ func (d *Daemon) PrepareExec(ctx context.Context, req ipc.PrepareExecRequest) (i
 	synthEnv = projectSafeGitCommitEnv(d.userHome, ws, pubDir, synthEnv)
 	_ = projectKnownHosts(d.userHome, ws, pubDir, prof)
 
-	if req.ToolCallID != "" {
-		d.correlator.Start(req.ToolCallID, sessionKey, sessionID, harnessName, ws, req.Cwd, "exec")
-	}
+	proxyTok := d.ensureSessionProxyToken(sessionKey, sessionID, harnessName, ws)
 
 	return ipc.PrepareExecResponse{
 		SessionID:          sessionID,
+		Harness:            harnessName,
+		ToolCallID:         req.ToolCallID,
 		WorkspacePath:      ws,
+		Cwd:                execCwd,
 		SandboxProfilePath: sbPath,
 		SessionTmpDir:      tmpDir,
 		SessionPublicDir:   pubDir,
@@ -580,8 +757,53 @@ func (d *Daemon) PrepareExec(ctx context.Context, req ipc.PrepareExecRequest) (i
 		CABundlePath:       d.layout.CABundlePath,
 		SSHAgentSockPath:   sshSock,
 		HasLocalhostGrant:  prof.Localhost != nil && prof.Localhost.Mode != "",
+		ProxyToken:         proxyTok,
 		SyntheticEnv:       synthEnv,
 	}, nil
+}
+
+func (d *Daemon) ensureSessionProxyToken(sessionKey, sessionID, harnessName, ws string) string {
+	cacheKey := sessionKey + "\x00" + ws
+	d.sessMu.Lock()
+	if d.sessionProxyTokens == nil {
+		d.sessionProxyTokens = make(map[string]string)
+	}
+	tok, exists := d.sessionProxyTokens[cacheKey]
+	if exists && tok != "" {
+		for i, k := range d.sessionProxyTokenOrder {
+			if k == cacheKey {
+				copy(d.sessionProxyTokenOrder[i:], d.sessionProxyTokenOrder[i+1:])
+				d.sessionProxyTokenOrder[len(d.sessionProxyTokenOrder)-1] = cacheKey
+				break
+			}
+		}
+	} else {
+		var raw [16]byte
+		if _, err := rand.Read(raw[:]); err == nil {
+			tok = hex.EncodeToString(raw[:])
+			for len(d.sessionProxyTokens) >= maxSessionProxyTokens && len(d.sessionProxyTokenOrder) > 0 {
+				oldest := d.sessionProxyTokenOrder[0]
+				copy(d.sessionProxyTokenOrder, d.sessionProxyTokenOrder[1:])
+				last := len(d.sessionProxyTokenOrder) - 1
+				d.sessionProxyTokenOrder[last] = ""
+				d.sessionProxyTokenOrder = d.sessionProxyTokenOrder[:last]
+				delete(d.sessionProxyTokens, oldest)
+			}
+			d.sessionProxyTokenOrder = append(d.sessionProxyTokenOrder, cacheKey)
+			d.sessionProxyTokens[cacheKey] = tok
+		}
+	}
+	d.sessMu.Unlock()
+
+	if tok != "" && d.proxySrv != nil {
+		d.proxySrv.RegisterProxyToken(tok, proxy.ProxyTokenBinding{
+			SessionKey:    sessionKey,
+			SessionID:     sessionID,
+			Harness:       harnessName,
+			WorkspacePath: ws,
+		})
+	}
+	return tok
 }
 
 func (d *Daemon) recompileSessionsForWorkspace(workspacePath string) {
@@ -623,6 +845,11 @@ func (d *Daemon) recompileSessionsForWorkspace(workspacePath string) {
 }
 
 func (d *Daemon) HandleHookPre(ctx context.Context, ev ipc.HookPreEvent) error {
+	_, err := d.HandleHookPreWithTokenStatus(ctx, ev)
+	return err
+}
+
+func (d *Daemon) HandleHookPreWithTokenStatus(ctx context.Context, ev ipc.HookPreEvent) (bool, error) {
 	if ev.TicketToolName != "" && ev.TicketArgsHash != "" {
 		sessID := ev.Record.ConversationID
 		if sessID == "" {
@@ -644,12 +871,43 @@ func (d *Daemon) HandleHookPre(ctx context.Context, ev ipc.HookPreEvent) error {
 			d.approvalMgr.RegisterPreToolTicket("h:"+ev.Record.Harness, ev.TicketToolName, ev.TicketArgsHash, 5*time.Minute)
 		}
 	}
-	if err := d.store.InsertToolCallPre(ctx, ev.Record); err != nil {
-		return err
+	rawToolCallID := ev.Record.ToolCallID
+	allowExecTok := ev.Record.Status == "running" && ev.Record.HookDecision == "allow"
+	tok := strings.TrimSpace(ev.ExecToken)
+	if tok == "" {
+		tok = strings.TrimSpace(ev.Record.ExecToken)
+	}
+	if allowExecTok && tok != "" {
+		ev.Record.ExecToken = tok
+	} else {
+		tok = ""
+		ev.ExecToken = ""
+		ev.Record.ExecToken = ""
+	}
+	effectiveTCID, err := d.store.InsertToolCallPreResolved(ctx, ev.Record)
+	if err != nil {
+		return false, err
+	}
+	ev.Record.ToolCallID = effectiveTCID
+
+	tokenRegistered := false
+	if allowExecTok && tok != "" {
+		d.dropExecTicketsByToolCall(ev.Record.SessionKey, rawToolCallID)
+		d.storeExecTicket(tok, execTicket{
+			SessionKey:    ev.Record.SessionKey,
+			Harness:       ev.Record.Harness,
+			SessionID:     ev.Record.ConversationID,
+			ToolCallID:    effectiveTCID,
+			WorkspacePath: ev.Record.WorkspacePath,
+			Cwd:           ev.Record.Cwd,
+		})
+		tokenRegistered = true
+	} else if !allowExecTok {
+		d.dropExecTicketsByToolCall(ev.Record.SessionKey, rawToolCallID)
 	}
 	if ev.Record.Status == "running" {
 		d.correlator.Start(
-			ev.Record.ToolCallID,
+			effectiveTCID,
 			ev.Record.SessionKey,
 			ev.Record.ConversationID,
 			ev.Record.Harness,
@@ -661,11 +919,12 @@ func (d *Daemon) HandleHookPre(ctx context.Context, ev ipc.HookPreEvent) error {
 	if d.convSyncer != nil && (ev.LSAddress != "" || ev.Record.ConversationID != "") {
 		d.convSyncer.ObserveEndpoint(ev.Record.ConversationID, ev.LSAddress, ev.CSRFToken)
 	}
-	return nil
+	return tokenRegistered, nil
 }
 
 func (d *Daemon) HandleHookPost(ctx context.Context, ev ipc.HookPostEvent) error {
-	d.correlator.End(ev.ToolCallID)
+	d.correlator.EndForSession(ev.SessionKey, ev.ToolCallID)
+	d.dropExecTicketsByToolCall(ev.SessionKey, ev.ToolCallID)
 	if ev.SessionKey != "" && ev.SessionTitle != "" {
 		_ = d.store.UpdateExistingSessionByKey(ctx, ev.SessionKey, ev.SessionTitle, "", "", "")
 	}
@@ -675,7 +934,7 @@ func (d *Daemon) HandleHookPost(ctx context.Context, ev ipc.HookPostEvent) error
 			endedAt = t
 		}
 	}
-	return d.store.FinalizeToolCallPost(ctx, ev.ToolCallID, endedAt, ev.ErrorText)
+	return d.store.FinalizeToolCallPostForSession(ctx, ev.ToolCallID, ev.SessionKey, endedAt, ev.ErrorText)
 }
 
 func (d *Daemon) RequestGenericApproval(ctx context.Context, p ipc.GenericPromptPayload) (bool, string, *trust.Rule, error) {
@@ -831,7 +1090,7 @@ func (d *Daemon) ExecuteHostCommand(ctx context.Context, req ipc.ExecuteHostComm
 			exitCode = 1
 		}
 	}
-	_ = d.store.FinalizeToolCallPost(ctx, tcID, time.Now().UTC(), errTxt)
+	_ = d.store.FinalizeToolCallPostForSession(ctx, tcID, sessionKey, time.Now().UTC(), errTxt)
 
 	return ipc.ExecuteHostCommandResponse{
 		ExitCode: exitCode,

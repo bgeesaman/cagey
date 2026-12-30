@@ -251,7 +251,17 @@ func Compile(in CompileInput) (string, error) {
 		sbplQuote(in.Layout.ConvsDir),
 		sbplQuote(sessDir),
 	)
-	fmt.Fprintf(&b, "(allow file-read* file-write* (subpath %s))\n\n", sbplQuote(sessPubDir))
+	fmt.Fprintf(&b, "(allow file-read* file-write* (subpath %s))\n", sbplQuote(sessPubDir))
+	if rawCageyBin := strings.TrimSpace(in.CageyBinaryPath); rawCageyBin != "" {
+		realCageyBin := paths.RealPathClean(rawCageyBin)
+		if realCageyBin != "" && filepath.IsAbs(realCageyBin) {
+			fmt.Fprintf(&b, "(deny file-write* (literal %s))\n", sbplQuote(realCageyBin))
+		}
+		if cleanCageyBin := filepath.Clean(rawCageyBin); filepath.IsAbs(cleanCageyBin) && cleanCageyBin != realCageyBin {
+			fmt.Fprintf(&b, "(deny file-write* (literal %s))\n", sbplQuote(cleanCageyBin))
+		}
+	}
+	b.WriteString("\n")
 
 	// 8. Network & Localhost Policy
 	b.WriteString(";; Network lockdown: only cagey loopback proxy + filtered ssh-agent.sock (+ earned localhost)\n")

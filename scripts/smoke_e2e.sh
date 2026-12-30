@@ -125,7 +125,7 @@ pass "1. cagey init configured agy, claude, codex, omp, pi"
 # ------------------------------------------------------------------------------
 AGY_OUT="$(printf '{"hookEventName":"PreToolUse","conversationId":"smk-conv-1","workspacePaths":["%s"],"cwd":"%s","toolCall":{"id":"tc-1","name":"run_command","args":{"CommandLine":"echo hi","BypassSandbox":true}}}' "${SMOKE_WS}" "${SMOKE_WS}" | "${CAGEY_BIN}" hook --harness=agy)"
 echo "${AGY_OUT}" | grep -q '"decision":"allow"' || fail "agy hook did not allow rewritten run_command: ${AGY_OUT}"
-echo "${AGY_OUT}" | grep -q 'exec --harness=agy' || fail "agy hook did not rewrite to cagey exec: ${AGY_OUT}"
+echo "${AGY_OUT}" | grep -q -- "-c 'echo hi'" || fail "agy hook did not rewrite to cagey -c: ${AGY_OUT}"
 echo "${AGY_OUT}" | grep -q '"BypassSandbox":false' || fail "agy hook did not strip BypassSandbox: ${AGY_OUT}"
 
 CLAUDE_OUT="$(printf '{"hook_event_name":"PreToolUse","session_id":"smk-cl-1","cwd":"%s","tool_name":"Bash","tool_input":{"command":"pytest","dangerouslyDisableSandbox":true,"timeout":12000}}' "${SMOKE_WS}" | "${CAGEY_BIN}" hook --harness=claude)"
@@ -318,8 +318,30 @@ done
 pass "3. Started isolated cagey daemon (127.0.0.1:${PROXY_PORT}), TLS upstream (:${UPSTREAM_PORT}), and host ssh-agent"
 
 # ------------------------------------------------------------------------------
-# 4. Zero-Trust Baseline inside real Seatbelt (`cagey exec`)
+# 4. Zero-Trust Baseline inside real Seatbelt (`cagey exec` + compact `-c ... -x <tok>`)
 # ------------------------------------------------------------------------------
+# 4.0. End-to-end compact command rewrite (`cagey hook` -> `cagey -c 'curl ...' -x <tok>`) + traffic.db attribution + replay fail-closed (exit 77)
+COMPACT_HOOK_IN="$(python3 -c 'import json,sys; ws,port=sys.argv[1],sys.argv[2]; print(json.dumps({"hookEventName":"PreToolUse","conversationId":"smk-compact-1","workspacePaths":[ws],"cwd":ws,"toolCall":{"id":"tc-compact-http-1","name":"run_command","args":{"CommandLine":f"curl -sS --noproxy '\'''\'' -w '\''\\n%{{http_code}}'\'' https://127.0.0.1:{port}/compact-ping","BypassSandbox":True}}}))' "${SMOKE_WS}" "${UPSTREAM_PORT}")"
+COMPACT_HOOK_OUT="$(printf '%s' "${COMPACT_HOOK_IN}" | "${CAGEY_BIN}" hook --harness=agy)"
+COMPACT_CMD="$(printf '%s' "${COMPACT_HOOK_OUT}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["overwrite"]["CommandLine"])')"
+printf '%s\n' "${COMPACT_CMD}" | grep -Eq " -c '.*' -x [0-9a-f]{24}$" || fail "expected compact -c ... -x <24-hex> rewrite against live daemon, got: ${COMPACT_CMD}"
+
+COMPACT_RESP="$(/bin/zsh -c "${COMPACT_CMD}")"
+echo "${COMPACT_RESP}" | tail -n1 | grep -qx "403" || fail "expected 403 fail-fast from compact command execution, got: ${COMPACT_RESP}"
+
+SMOKE_WS_REAL="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "${SMOKE_WS}")"
+COMPACT_ROW="$(sqlite3 "${CAGEY_HOME}/private/traffic.db" "SELECT session_key || '|' || COALESCE(conversation_id,'') || '|' || COALESCE(tool_call_id,'') || '|' || COALESCE(workspace_path,'') || '|' || decision FROM requests WHERE path='/compact-ping' ORDER BY id DESC LIMIT 1;")"
+[[ "${COMPACT_ROW}" == "agy:conv:smk-compact-1|smk-compact-1|tc-compact-http-1|${SMOKE_WS_REAL}|deny" ]] \
+  || fail "unexpected traffic.db attribution for compact command: got '${COMPACT_ROW}'"
+
+set +e
+/bin/zsh -c "${COMPACT_CMD}" >/dev/null 2>&1
+REPLAY_RC=$?
+set -e
+[[ "${REPLAY_RC}" -eq 77 ]] || fail "expected replay of consumed -x token to exit 77, got ${REPLAY_RC}"
+
+printf '{"hookEventName":"PostToolUse","conversationId":"smk-compact-1","workspacePaths":["%s"],"cwd":"%s","toolCall":{"id":"tc-compact-http-1","name":"run_command"}}' "${SMOKE_WS}" "${SMOKE_WS}" | "${CAGEY_BIN}" hook --harness=agy >/dev/null
+
 # 4a. Reading workspace .env inside cagey exec must fail with EPERM, while .env.example succeeds!
 if "${CAGEY_BIN}" exec --harness agy --session smk1 --workspace "${SMOKE_WS}" -c "cat '${SMOKE_WS}/.env'" >/dev/null 2>&1; then
   fail "cagey exec unexpectedly allowed reading workspace .env"

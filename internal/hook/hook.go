@@ -3,6 +3,7 @@ package hook
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -31,32 +32,49 @@ type Options struct {
 }
 
 type normalizedHookInput struct {
-	Harness        string
-	IsPost         bool
-	SessionID      string
-	SessionTitle   string
-	WorkspacePaths []string
-	ArtifactDir    string
-	Cwd            string
-	ModelName      string
-	LastUserInput  string
-	StepIdx        *int
-	ToolCallID     string
-	ToolName       string
-	ToolArgs       map[string]any
-	ErrorText      string
-	HasUI          bool
+	Harness             string
+	IsPost              bool
+	SessionID           string
+	SessionTitle        string
+	WorkspacePaths      []string
+	ArtifactDir         string
+	Cwd                 string
+	ModelName           string
+	LastUserInput       string
+	StepIdx             *int
+	ToolCallID          string
+	ToolCallIDSynthetic bool
+	ToolName            string
+	ToolArgs            map[string]any
+	ErrorText           string
+	HasUI               bool
+}
+
+type shellRewriteSpec struct {
+	OrigCmd    string
+	CmdKey     string
+	ExecToken  string
+	Harness    string
+	SessionID  string
+	ToolCallID string
+	Workspace  string
+	Cwd        string
+	CageyBin   string
+	BinExpr    string
 }
 
 type evalResult struct {
-	Decision       string         // "allow" | "deny" | "ask" | "force_ask"
-	Reason         string
-	AgyOverwrite   map[string]any // shallow merge for agy
-	UpdatedInput   map[string]any // full replacement for claude, codex, omp, pi
-	BypassStripped bool
-	TicketToolName string
-	TicketArgsHash string
-	PendingMCPEnt  string // "server:tool" when prompting on unallowlisted 3rd-party MCP
+	Decision           string         // "allow" | "deny" | "ask" | "force_ask"
+	Reason             string
+	AgyOverwrite       map[string]any // shallow merge for agy
+	UpdatedInput       map[string]any // full replacement for claude, codex, omp, pi
+	BypassStripped     bool
+	TicketToolName     string
+	TicketArgsHash     string
+	PendingMCPEnt      string // "server:tool" when prompting on unallowlisted 3rd-party MCP
+	ShellRewrite       *shellRewriteSpec
+	AlreadyRewritten   bool
+	ExistingToolCallID string
 }
 
 // Strict Antigravity protojson output types (NO unknown top-level keys!)
@@ -115,11 +133,31 @@ func Execute(r io.Reader, w io.Writer, opts Options) error {
 	res := evaluatePreTool(in, primaryWS, layout, cageyBin, opts.UserHome)
 
 	sessionKey := computeHookSessionKey(in.Harness, in.SessionID, primaryWS)
+	if res.AlreadyRewritten && in.ToolCallIDSynthetic {
+		if res.ExistingToolCallID != "" {
+			in.ToolCallID = res.ExistingToolCallID
+		} else {
+			in.ToolCallID = deterministicRewrittenToolCallID(sessionKey, fmt.Sprintf("%v", in.ToolArgs))
+		}
+	}
 	argsJSON, targetSummary := redact.SanitizeToolArgs(in.ToolName, in.ToolArgs, cfg.Logging)
 
 	status := "running"
 	if res.Decision == "deny" {
 		status = "denied"
+	}
+
+	var execToken string
+	if res.ShellRewrite != nil && status == "running" && res.Decision == "allow" {
+		execToken = res.ShellRewrite.ExecToken
+	}
+
+	effectiveCwd := paths.RealPathClean(in.Cwd)
+	if effectiveCwd == "" {
+		effectiveCwd = primaryWS
+	}
+	if res.ShellRewrite != nil && res.ShellRewrite.Cwd != "" {
+		effectiveCwd = res.ShellRewrite.Cwd
 	}
 
 	rec := store.ToolCallRecord{
@@ -129,7 +167,7 @@ func Execute(r io.Reader, w io.Writer, opts Options) error {
 		ConversationID:    in.SessionID,
 		SessionTitle:      capUTF8(in.SessionTitle, 256),
 		WorkspacePath:     primaryWS,
-		Cwd:               paths.RealPathClean(in.Cwd),
+		Cwd:               effectiveCwd,
 		StepIdx:           in.StepIdx,
 		ModelName:         in.ModelName,
 		UserPromptPreview: capUTF8(in.LastUserInput, 1024),
@@ -141,9 +179,27 @@ func Execute(r io.Reader, w io.Writer, opts Options) error {
 		HookDecision:      res.Decision,
 		HookReason:        res.Reason,
 		Status:            status,
+		ExecToken:         execToken,
 	}
 
-	recordPreToolUse(layout, rec, res.TicketToolName, res.TicketArgsHash)
+	var registered bool
+	if !(res.AlreadyRewritten && hasExistingToolCallInStore(layout, sessionKey, rec.ToolCallID)) {
+		registered = recordPreToolUse(layout, rec, res.TicketToolName, res.TicketArgsHash, execToken)
+	}
+	if res.ShellRewrite != nil {
+		rewrittenCmd := finalizeShellRewrite(res.ShellRewrite, registered)
+		if in.Harness == "agy" {
+			if res.AgyOverwrite == nil {
+				res.AgyOverwrite = map[string]any{}
+			}
+			res.AgyOverwrite[res.ShellRewrite.CmdKey] = rewrittenCmd
+		} else {
+			if res.UpdatedInput == nil {
+				res.UpdatedInput = map[string]any{}
+			}
+			res.UpdatedInput[res.ShellRewrite.CmdKey] = rewrittenCmd
+		}
+	}
 	if res.PendingMCPEnt != "" && (res.Decision == "force_ask" || res.Decision == "ask") {
 		stashPendingMCPApproval(layout, in.ToolCallID, primaryWS, res.PendingMCPEnt)
 	}
@@ -222,6 +278,7 @@ func parseHookEnvelope(raw []byte, defaultHarness string) (normalizedHookInput, 
 	}
 	if out.ToolCallID == "" {
 		out.ToolCallID = syntheticUUID()
+		out.ToolCallIDSynthetic = true
 	}
 	return out, nil
 }
@@ -296,14 +353,14 @@ func evaluatePreTool(
 
 	// 2. Shell Command Interception & `cagey exec` Rewrite (`run_command`, `Bash`, `bash`)
 	if isShellToolName(in.Harness, lowerTool) {
-		return rewriteShellToolCall(in, primaryWS, layout, cageyBin)
+		return rewriteShellToolCall(in, primaryWS, projProfile, layout, cageyBin)
 	}
 
 	// 3. Out-of-Sandbox Built-In File / Search / Patch Tool Gating
 	if isWrite, isFileOrPatch := classifyFileOrPatchTool(lowerTool); isFileOrPatch {
 		targets := extractFileToolTargets(lowerTool, args, in.Cwd, primaryWS)
 		for _, target := range targets {
-			if denyMsg := checkOutOfSandboxPath(target, isWrite, in, primaryWS, projProfile, userHome, layout); denyMsg != "" {
+			if denyMsg := checkOutOfSandboxPath(target, isWrite, in, primaryWS, projProfile, userHome, layout, cageyBin); denyMsg != "" {
 				if strings.Contains(denyMsg, "crown-jewel") {
 					recordSecurityAlertFast(layout, store.SecurityAlertRecord{
 						Severity:       "HIGH",
@@ -328,37 +385,88 @@ func evaluatePreTool(
 	return evalResult{Decision: "allow"}
 }
 
+func extractShellCommandStrict(harness string, args map[string]any) (cmdKey string, origCmd string, errReason string) {
+	if args == nil {
+		return "", "", "Blocked by cagey: shell tool call is missing a string command argument (fail-closed)."
+	}
+	if _, hasArgv := args["argv"]; hasArgv {
+		return "", "", "Blocked by cagey: non-string argv command payload on shell tool is rejected (fail-closed)."
+	}
+	allCmdKeys := []string{"CommandLine", "commandLine", "command", "cmd"}
+	for _, k := range allCmdKeys {
+		if v, exists := args[k]; exists {
+			if _, ok := v.(string); !ok {
+				return "", "", fmt.Sprintf("Blocked by cagey: shell tool field %q must be a string, got %T (fail-closed).", k, v)
+			}
+		}
+	}
+
+	var priority []string
+	if harness == "agy" {
+		priority = []string{"CommandLine", "commandLine", "command", "cmd"}
+	} else {
+		priority = []string{"command", "cmd", "CommandLine", "commandLine"}
+	}
+	for _, k := range priority {
+		if v, exists := args[k]; exists {
+			if s, ok := v.(string); ok {
+				return k, s, ""
+			}
+		}
+	}
+	return "", "", "Blocked by cagey: shell tool call is missing a string command field (fail-closed)."
+}
+
 func rewriteShellToolCall(
 	in normalizedHookInput,
 	primaryWS string,
+	projProfile trust.ProjectProfile,
 	layout *paths.Layout,
 	cageyBin string,
 ) evalResult {
 	args := in.ToolArgs
-	var cmdKey, origCmd string
-	switch in.Harness {
-	case "agy":
-		cmdKey = "CommandLine"
-		origCmd = extractString(args, "CommandLine", "commandLine", "command")
-	default:
-		cmdKey = "command"
-		origCmd = extractString(args, "command", "cmd", "CommandLine")
-	}
-
 	bypassAttempted := hasTruthyFlag(args, "BypassSandbox", "bypassSandbox", "dangerouslyDisableSandbox")
+
+	cmdKey, origCmd, cmdErr := extractShellCommandStrict(in.Harness, args)
+	if cmdErr != "" {
+		return evalResult{
+			Decision:       "deny",
+			Reason:         cmdErr,
+			BypassStripped: bypassAttempted,
+		}
+	}
 
 	sessionID := in.SessionID
 	if sessionID == "" {
 		sessionID = "default"
 	}
-	cwd := in.Cwd
-	if cwd == "" {
-		cwd = primaryWS
+	baseCwd := paths.RealPathClean(in.Cwd)
+	if baseCwd == "" {
+		baseCwd = primaryWS
+	}
+	cwd := baseCwd
+	if argDir := strings.TrimSpace(extractString(args, "workdir", "cwd", "Cwd")); argDir != "" {
+		if resolved := resolveAgainst(argDir, baseCwd); resolved != "" {
+			cwd = resolved
+		}
 	}
 
-	rewrittenCmd := origCmd
-	if !isAlreadyCageyExec(origCmd, cageyBin) {
-		rewrittenCmd = buildCageyExecCommandLine(cageyBin, in.Harness, sessionID, in.ToolCallID, primaryWS, cwd, origCmd)
+	binExpr := resolveCompactCageyBin(cageyBin, os.Getenv("PATH"), primaryWS, in.WorkspacePaths, cwd, projProfile)
+	alreadyRewritten, existingTCID := matchAlreadyCageyExecForBin(origCmd, cageyBin, binExpr, layout, in.Harness, sessionID, in.ToolCallID, in.ToolCallIDSynthetic, primaryWS, cwd)
+	var rewriteSpec *shellRewriteSpec
+	if !alreadyRewritten {
+		rewriteSpec = &shellRewriteSpec{
+			OrigCmd:    origCmd,
+			CmdKey:     cmdKey,
+			ExecToken:  newExecToken(),
+			Harness:    in.Harness,
+			SessionID:  sessionID,
+			ToolCallID: in.ToolCallID,
+			Workspace:  primaryWS,
+			Cwd:        cwd,
+			CageyBin:   cageyBin,
+			BinExpr:    binExpr,
+		}
 	}
 
 	isGitPush := ContainsGitPush(origCmd)
@@ -386,29 +494,122 @@ func rewriteShellToolCall(
 	switch in.Harness {
 	case "agy":
 		ow := map[string]any{
-			cmdKey:          rewrittenCmd,
+			cmdKey:          origCmd,
 			"BypassSandbox": false,
 		}
 		return evalResult{
-			Decision:       "allow",
-			AgyOverwrite:   ow,
-			BypassStripped: bypassAttempted,
+			Decision:           "allow",
+			AgyOverwrite:       ow,
+			BypassStripped:     bypassAttempted,
+			ShellRewrite:       rewriteSpec,
+			AlreadyRewritten:   alreadyRewritten,
+			ExistingToolCallID: existingTCID,
 		}
 
 	default: // claude, codex, omp, pi
 		updated := cloneArgsWithoutBypass(args)
-		updated["command"] = rewrittenCmd
+		updated[cmdKey] = origCmd
 		return evalResult{
-			Decision:       "allow",
-			UpdatedInput:   updated,
-			BypassStripped: bypassAttempted,
+			Decision:           "allow",
+			UpdatedInput:       updated,
+			BypassStripped:     bypassAttempted,
+			ShellRewrite:       rewriteSpec,
+			AlreadyRewritten:   alreadyRewritten,
+			ExistingToolCallID: existingTCID,
 		}
 	}
 }
 
-func buildCageyExecCommandLine(cageyBin, harness, sessionID, toolCallID, workspace, cwd, origCmd string) string {
+func resolveCompactCageyBin(
+	cageyBin string,
+	pathEnv string,
+	primaryWS string,
+	workspacePaths []string,
+	cwd string,
+	projProfile trust.ProjectProfile,
+) string {
+	if cageyBin == "" || cageyBin == "cagey" {
+		return "cagey"
+	}
+	wantBin := paths.RealPathClean(cageyBin)
+	if wantBin == "" || strings.TrimSpace(pathEnv) == "" {
+		return shellQuote(cageyBin)
+	}
+
+	var writableRoots []string
+	addWritableRoot := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return
+		}
+		if clean := filepath.Clean(p); filepath.IsAbs(clean) && clean != "/" {
+			writableRoots = append(writableRoots, clean)
+		}
+		if real := paths.RealPathClean(p); real != "" && real != "/" {
+			writableRoots = append(writableRoots, real)
+		}
+	}
+
+	addWritableRoot("/tmp")
+	addWritableRoot("/private/tmp")
+	addWritableRoot(os.Getenv("TMPDIR"))
+	addWritableRoot(primaryWS)
+	for _, ws := range workspacePaths {
+		addWritableRoot(ws)
+	}
+	addWritableRoot(cwd)
+	for _, m := range projProfile.FilesystemMounts {
+		if strings.EqualFold(strings.TrimSpace(m.Mode), "read-write") {
+			addWritableRoot(m.Path)
+		}
+	}
+
+	isSandboxWritable := func(p string) bool {
+		cleanP := filepath.Clean(p)
+		realP := paths.RealPathClean(p)
+		for _, root := range writableRoots {
+			if isWithinDir(cleanP, root) || isWithinDir(realP, root) {
+				return true
+			}
+		}
+		return false
+	}
+
+	if isSandboxWritable(wantBin) || isSandboxWritable(cageyBin) {
+		return shellQuote(cageyBin)
+	}
+
+	for _, entry := range filepath.SplitList(pathEnv) {
+		if entry == "" || !filepath.IsAbs(entry) {
+			return shellQuote(cageyBin)
+		}
+		if isSandboxWritable(entry) {
+			return shellQuote(cageyBin)
+		}
+		candidate := filepath.Join(entry, "cagey")
+		if _, err := os.Lstat(candidate); err == nil {
+			if fi, sErr := os.Stat(candidate); sErr == nil && !fi.IsDir() && fi.Mode()&0o111 != 0 && paths.RealPathClean(candidate) == wantBin {
+				return "cagey"
+			}
+			return shellQuote(cageyBin)
+		}
+	}
+	return shellQuote(cageyBin)
+}
+
+func finalizeShellRewrite(spec *shellRewriteSpec, registered bool) string {
+	binExpr := spec.BinExpr
+	if binExpr == "" {
+		binExpr = resolveCompactCageyBin(spec.CageyBin, os.Getenv("PATH"), spec.Workspace, nil, spec.Cwd, trust.ProjectProfile{})
+	}
+	if registered && spec.ExecToken != "" {
+		return fmt.Sprintf("%s -c %s -x %s", binExpr, shellQuote(spec.OrigCmd), spec.ExecToken)
+	}
+	return buildStatelessCageyCommandLine(binExpr, spec.Harness, spec.SessionID, spec.ToolCallID, spec.Workspace, spec.Cwd, spec.OrigCmd)
+}
+
+func buildStatelessTrailingFlags(harness, sessionID, toolCallID, workspace, cwd string) string {
 	var parts []string
-	parts = append(parts, shellQuote(cageyBin), "exec")
 	parts = append(parts, "--harness="+shellQuoteIfNeeded(harness))
 	parts = append(parts, "--session="+shellQuoteIfNeeded(sessionID))
 	if toolCallID != "" {
@@ -417,24 +618,280 @@ func buildCageyExecCommandLine(cageyBin, harness, sessionID, toolCallID, workspa
 	if workspace != "" {
 		parts = append(parts, "--workspace="+shellQuote(workspace))
 	}
-	if cwd != "" {
+	if cwd != "" && cwd != workspace {
 		parts = append(parts, "--cwd="+shellQuote(cwd))
 	}
-	parts = append(parts, "-c", shellQuote(origCmd))
-	return strings.Join(parts, " ")
+	return " " + strings.Join(parts, " ")
 }
 
-func isAlreadyCageyExec(cmd, cageyBin string) bool {
-	trimmed := strings.TrimSpace(cmd)
-	if strings.HasPrefix(trimmed, "cagey exec ") || strings.HasPrefix(trimmed, "'cagey' exec ") {
+func buildStatelessCageyCommandLine(binExpr, harness, sessionID, toolCallID, workspace, cwd, origCmd string) string {
+	return binExpr + " -c " + shellQuote(origCmd) + buildStatelessTrailingFlags(harness, sessionID, toolCallID, workspace, cwd)
+}
+
+// parseShellQuotedLiteral strictly parses a single-quoted literal emitted by shellQuote(s):
+// one or more `'...'` segments joined EXCLUSIVELY by `"'\"'\"'"` (i.e. `'"'"'`), with zero
+// parameter/command expansions, backslashes, or unquoted characters.
+func parseShellQuotedLiteral(s string, start int) (decoded string, nextPos int, ok bool) {
+	if start >= len(s) || s[start] != '\'' {
+		return "", 0, false
+	}
+	pos := start + 1
+	var b strings.Builder
+	for {
+		closeRel := strings.IndexByte(s[pos:], '\'')
+		if closeRel < 0 {
+			return "", 0, false
+		}
+		b.WriteString(s[pos : pos+closeRel])
+		pos += closeRel + 1 // consume closing `'`
+		if strings.HasPrefix(s[pos:], "\"'\"'") {
+			b.WriteByte('\'')
+			pos += 4 // consume `"'"'` (final `'` opens the next `'...'` segment)
+			continue
+		}
+		break
+	}
+	if pos < len(s) && s[pos] != ' ' {
+		return "", 0, false
+	}
+	return b.String(), pos, true
+}
+
+func isLowerHexExecToken(tok string) bool {
+	if len(tok) != 24 {
+		return false
+	}
+	for i := 0; i < len(tok); i++ {
+		c := tok[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func lookupLiveExecTokenInStore(layout *paths.Layout, tok, harness, sessionID, toolCallID, primaryWS, cwd string) (bool, string) {
+	if layout == nil || layout.DBPath == "" {
+		return false, ""
+	}
+	st, err := store.OpenReadOnly(layout.DBPath)
+	if err != nil {
+		return false, ""
+	}
+	defer st.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if !st.HasLiveExecToken(ctx, tok, harness, sessionID, toolCallID, primaryWS, cwd) {
+		return false, ""
+	}
+	var recTCID string
+	_ = st.DB().QueryRowContext(ctx, `SELECT tool_call_id FROM tool_calls WHERE exec_token = ? LIMIT 1`, tok).Scan(&recTCID)
+	return true, recTCID
+}
+
+func hasExistingToolCallInStore(layout *paths.Layout, sessionKey, toolCallID string) bool {
+	if layout == nil || layout.DBPath == "" || strings.TrimSpace(toolCallID) == "" {
+		return false
+	}
+	st, err := store.OpenReadOnly(layout.DBPath)
+	if err != nil {
+		return false
+	}
+	defer st.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if tc, err := st.GetToolCallByID(ctx, toolCallID); err == nil && tc != nil {
 		return true
 	}
-	if cageyBin != "" {
-		if strings.HasPrefix(trimmed, cageyBin+" exec ") || strings.HasPrefix(trimmed, shellQuote(cageyBin)+" exec ") {
-			return true
+	if sessionKey != "" {
+		scoped := store.ScopedToolCallID(sessionKey, toolCallID)
+		if scoped != toolCallID {
+			if tc, err := st.GetToolCallByID(ctx, scoped); err == nil && tc != nil {
+				return true
+			}
 		}
 	}
 	return false
+}
+
+func deterministicRewrittenToolCallID(sessionKey, payload string) string {
+	sum := sha256.Sum256([]byte(sessionKey + "\x00" + payload))
+	hx := hex.EncodeToString(sum[:16])
+	return fmt.Sprintf("syn-%s-%s-4%s-8%s-%s", hx[0:8], hx[8:12], hx[13:16], hx[17:20], hx[20:32])
+}
+
+func isSyntheticToolCallID(s string) bool {
+	if len(s) != 40 || !strings.HasPrefix(s, "syn-") {
+		return false
+	}
+	for i := 4; i < len(s); i++ {
+		c := s[i]
+		switch i {
+		case 12, 17, 22, 27:
+			if c != '-' {
+				return false
+			}
+		default:
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func buildLegacyExecFlags(harness, sessionID, toolCallID, workspace, cwd string, includeEqualCwd bool) string {
+	var parts []string
+	parts = append(parts, "--harness="+shellQuoteIfNeeded(harness))
+	parts = append(parts, "--session="+shellQuoteIfNeeded(sessionID))
+	if toolCallID != "" {
+		parts = append(parts, "--tool-call-id="+shellQuoteIfNeeded(toolCallID))
+	}
+	if workspace != "" {
+		parts = append(parts, "--workspace="+shellQuote(workspace))
+	}
+	if cwd != "" && (includeEqualCwd || cwd != workspace) {
+		parts = append(parts, "--cwd="+shellQuote(cwd))
+	}
+	return " " + strings.Join(parts, " ")
+}
+
+func isAlreadyCageyExec(
+	cmd, cageyBin string,
+	layout *paths.Layout,
+	harness, sessionID, toolCallID, primaryWS, cwd string,
+) bool {
+	var proj trust.ProjectProfile
+	if layout != nil && primaryWS != "" {
+		proj = loadProjectProfileFast(layout, primaryWS)
+	}
+	var wsList []string
+	if primaryWS != "" {
+		wsList = []string{primaryWS}
+	}
+	binExpr := resolveCompactCageyBin(cageyBin, os.Getenv("PATH"), primaryWS, wsList, cwd, proj)
+	return isAlreadyCageyExecForBin(cmd, cageyBin, binExpr, layout, harness, sessionID, toolCallID, toolCallID == "" || isSyntheticToolCallID(toolCallID), primaryWS, cwd)
+}
+
+func isAlreadyCageyExecForBin(
+	cmd, cageyBin, binExpr string,
+	layout *paths.Layout,
+	harness, sessionID, toolCallID string,
+	toolCallIDSynthetic bool,
+	primaryWS, cwd string,
+) bool {
+	ok, _ := matchAlreadyCageyExecForBin(cmd, cageyBin, binExpr, layout, harness, sessionID, toolCallID, toolCallIDSynthetic, primaryWS, cwd)
+	return ok
+}
+
+func matchAlreadyCageyExecForBin(
+	cmd, cageyBin, binExpr string,
+	layout *paths.Layout,
+	harness, sessionID, toolCallID string,
+	toolCallIDSynthetic bool,
+	primaryWS, cwd string,
+) (bool, string) {
+	trimmed := strings.Trim(cmd, " \t")
+	if trimmed == "" {
+		return false, ""
+	}
+	var allowedBins []string
+	if binExpr == "cagey" {
+		allowedBins = append(allowedBins, "cagey", "'cagey'")
+	}
+	if cageyBin != "" && cageyBin != "cagey" {
+		allowedBins = append(allowedBins, shellQuote(cageyBin))
+		if shellQuoteIfNeeded(cageyBin) == cageyBin {
+			allowedBins = append(allowedBins, cageyBin)
+		}
+	}
+
+	candidateToolCallIDs := func(rem string) []string {
+		if !toolCallIDSynthetic {
+			return []string{toolCallID}
+		}
+		out := []string{""}
+		if toolCallID != "" {
+			out = append(out, toolCallID)
+		}
+		wantBefore := " --harness=" + shellQuoteIfNeeded(harness) + " --session=" + shellQuoteIfNeeded(sessionID) + " --tool-call-id="
+		if strings.HasPrefix(rem, wantBefore) && len(rem) >= len(wantBefore)+40 {
+			cand := rem[len(wantBefore) : len(wantBefore)+40]
+			if isSyntheticToolCallID(cand) && cand != toolCallID {
+				out = append(out, cand)
+			}
+		}
+		return out
+	}
+
+	checkTCID := toolCallID
+	if toolCallIDSynthetic {
+		checkTCID = "syn-00000000-0000-4000-8000-000000000000"
+	}
+
+	for _, b := range allowedBins {
+		// A & C: Command-first `<bin> -c '<origCmd>' ...`
+		if prefix := b + " -c "; strings.HasPrefix(trimmed, prefix) {
+			_, nextPos, ok := parseShellQuotedLiteral(trimmed, len(prefix))
+			if !ok || nextPos >= len(trimmed) || trimmed[nextPos] != ' ' {
+				return false, ""
+			}
+			rem := trimmed[nextPos:]
+
+			// 1. Exact stateless offline rewrite matching this hook envelope's full attribution.
+			for _, candTC := range candidateToolCallIDs(rem) {
+				if rem == buildStatelessTrailingFlags(harness, sessionID, candTC, primaryWS, cwd) {
+					return true, candTC
+				}
+			}
+
+			// 2. Exact compact token form (` -x <24-lowercase-hex>` reaching EOF) verified live in traffic.db.
+			if strings.HasPrefix(rem, " -x ") {
+				tok := rem[len(" -x "):]
+				if isLowerHexExecToken(tok) {
+					if ok, recTCID := lookupLiveExecTokenInStore(layout, tok, harness, sessionID, checkTCID, primaryWS, cwd); ok {
+						return true, recTCID
+					}
+				}
+			}
+			return false, ""
+		}
+
+		// B: Token-first `<bin> -x <24-lowercase-hex> -c '<origCmd>'` reaching exact EOF + live in traffic.db.
+		if prefix := b + " -x "; strings.HasPrefix(trimmed, prefix) {
+			pos := len(prefix)
+			if len(trimmed) <= pos+24+len(" -c ") {
+				return false, ""
+			}
+			tok := trimmed[pos : pos+24]
+			if !isLowerHexExecToken(tok) || !strings.HasPrefix(trimmed[pos+24:], " -c ") {
+				return false, ""
+			}
+			_, endPos, ok := parseShellQuotedLiteral(trimmed, pos+24+len(" -c "))
+			if !ok || endPos != len(trimmed) {
+				return false, ""
+			}
+			return lookupLiveExecTokenInStore(layout, tok, harness, sessionID, checkTCID, primaryWS, cwd)
+		}
+
+		// D: Genuine legacy `<bin> exec --harness=<h> --session=<s> [--tool-call-id=<tid>] --workspace='<ws>' [--cwd='<cwd>'] -c '<origCmd>'`.
+		if prefix := b + " exec "; strings.HasPrefix(trimmed, prefix) {
+			rem := trimmed[len(b+" exec"):]
+			for _, candTC := range candidateToolCallIDs(rem) {
+				for _, includeEqualCwd := range []bool{true, false} {
+					flagPrefix := buildLegacyExecFlags(harness, sessionID, candTC, primaryWS, cwd, includeEqualCwd) + " -c "
+					if strings.HasPrefix(rem, flagPrefix) {
+						_, endPos, ok := parseShellQuotedLiteral(rem, len(flagPrefix))
+						if ok && endPos == len(rem) {
+							return true, candTC
+						}
+					}
+				}
+			}
+			return false, ""
+		}
+	}
+	return false, ""
 }
 
 func checkOutOfSandboxPath(
@@ -445,9 +902,20 @@ func checkOutOfSandboxPath(
 	proj trust.ProjectProfile,
 	userHome string,
 	layout *paths.Layout,
+	cageyBin string,
 ) string {
 	if resolvedTarget == "" {
 		return ""
+	}
+
+	// 0. Write-protect the active cagey binary (even if built inside workspace or a read-write mount).
+	if isWrite && strings.TrimSpace(cageyBin) != "" && cageyBin != "cagey" {
+		realBin := paths.RealPathClean(cageyBin)
+		cleanBin := filepath.Clean(strings.TrimSpace(cageyBin))
+		if (realBin != "" && filepath.IsAbs(realBin) && resolvedTarget == realBin) ||
+			(filepath.IsAbs(cleanBin) && resolvedTarget == cleanBin) {
+			return fmt.Sprintf("Blocked by cagey: %s resolves to the protected cagey binary (%s), which is write-protected.", resolvedTarget, realBin)
+		}
 	}
 
 	// 1. Permanent Crown-Jewel Hard-Deny (including symlink resolution!)
@@ -656,23 +1124,34 @@ func writeHarnessPreOutput(w io.Writer, harness string, res evalResult) error {
 		})
 
 	case "codex":
-		permDec := res.Decision
-		if permDec != "deny" {
-			permDec = "allow"
+		if res.Decision == "deny" {
+			hso := map[string]any{
+				"hookEventName":      "PreToolUse",
+				"permissionDecision": "deny",
+			}
+			if res.Reason != "" {
+				hso["permissionDecisionReason"] = res.Reason
+			}
+			return enc.Encode(map[string]any{
+				"hookSpecificOutput": hso,
+			})
 		}
-		hso := map[string]any{
-			"hookEventName":      "PreToolUse",
-			"permissionDecision": permDec,
+		if res.UpdatedInput != nil {
+			hso := map[string]any{
+				"hookEventName":      "PreToolUse",
+				"permissionDecision": "allow",
+				"updatedInput":       res.UpdatedInput,
+			}
+			if res.Reason != "" {
+				hso["permissionDecisionReason"] = res.Reason
+			}
+			return enc.Encode(map[string]any{
+				"hookSpecificOutput": hso,
+			})
 		}
-		if res.Reason != "" {
-			hso["permissionDecisionReason"] = res.Reason
-		}
-		if res.UpdatedInput != nil && permDec == "allow" {
-			hso["updatedInput"] = res.UpdatedInput
-		}
-		return enc.Encode(map[string]any{
-			"hookSpecificOutput": hso,
-		})
+		// Codex rejects standalone `permissionDecision: "allow"` without `updatedInput`;
+		// exit 0 with empty JSON `{}` to allow unmodified tool calls cleanly.
+		return enc.Encode(map[string]any{})
 
 	default: // omp, pi
 		out := map[string]any{
@@ -693,7 +1172,7 @@ func writeHarnessPreOutput(w io.Writer, harness string, res evalResult) error {
 
 func isShellToolName(harness, lowerTool string) bool {
 	switch lowerTool {
-	case "run_command", "bash":
+	case "run_command", "bash", "exec_command", "shell_command", "shell", "local_shell":
 		return true
 	default:
 		return false
@@ -704,7 +1183,8 @@ func cloneArgsWithoutBypass(args map[string]any) map[string]any {
 	out := make(map[string]any, len(args)+1)
 	for k, v := range args {
 		switch k {
-		case "dangerouslyDisableSandbox", "BypassSandbox", "bypassSandbox":
+		case "dangerouslyDisableSandbox", "BypassSandbox", "bypassSandbox",
+			"CommandLine", "commandLine", "command", "cmd":
 			continue
 		default:
 			out[k] = v
@@ -775,7 +1255,7 @@ func loadProjectProfileFast(layout *paths.Layout, workspacePath string) trust.Pr
 }
 
 func promptViaDaemonUI(layout *paths.Layout, cageyBin string, payload ipc.GenericPromptPayload) (bool, string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 230*time.Second)
 	defer cancel()
 	_ = execbox.EnsureDaemonRunning(ctx, layout, cageyBin)
 	resp, err := ipc.CallAdmin(ctx, layout.AdminSockPath, ipc.AdminRequest{
@@ -861,13 +1341,14 @@ func handlePostToolUse(layout *paths.Layout, in normalizedHookInput) {
 	}
 
 	now := time.Now().UTC()
+	sessionKey := computeHookSessionKey(in.Harness, in.SessionID, resolvePrimaryWorkspace(in))
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
 	resp, err := ipc.CallAdmin(ctx, layout.AdminSockPath, ipc.AdminRequest{
 		Type: "hook_post_tool",
 		HookPost: &ipc.HookPostEvent{
 			ToolCallID:   in.ToolCallID,
-			SessionKey:   computeHookSessionKey(in.Harness, in.SessionID, resolvePrimaryWorkspace(in)),
+			SessionKey:   sessionKey,
 			SessionTitle: capUTF8(in.SessionTitle, 256),
 			EndedAt:      now.Format(time.RFC3339Nano),
 			ErrorText:    in.ErrorText,
@@ -886,17 +1367,18 @@ func handlePostToolUse(layout *paths.Layout, in normalizedHookInput) {
 	defer st.Close()
 	dbCtx, dbCancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer dbCancel()
-	_ = st.FinalizeToolCallPost(dbCtx, in.ToolCallID, now, in.ErrorText)
+	_ = st.FinalizeToolCallPostForSession(dbCtx, in.ToolCallID, sessionKey, now, in.ErrorText)
 }
 
-func recordPreToolUse(layout *paths.Layout, rec store.ToolCallRecord, ticketTool, ticketHash string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+func recordPreToolUse(layout *paths.Layout, rec store.ToolCallRecord, ticketTool, ticketHash, execToken string) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 	defer cancel()
 
 	resp, err := ipc.CallAdmin(ctx, layout.AdminSockPath, ipc.AdminRequest{
 		Type: "hook_pre_tool",
 		HookPre: &ipc.HookPreEvent{
 			Record:         rec,
+			ExecToken:      execToken,
 			LSAddress:      strings.TrimSpace(os.Getenv("ANTIGRAVITY_LS_ADDRESS")),
 			CSRFToken:      strings.TrimSpace(os.Getenv("ANTIGRAVITY_CSRF_TOKEN")),
 			TicketToolName: ticketTool,
@@ -904,20 +1386,30 @@ func recordPreToolUse(layout *paths.Layout, rec store.ToolCallRecord, ticketTool
 		},
 	})
 	if err == nil && resp.OK {
-		return
+		if execToken == "" {
+			return false
+		}
+		if m, ok := resp.Data.(map[string]any); ok {
+			if reg, ok := m["execTokenRegistered"].(bool); ok && reg {
+				return true
+			}
+		}
+		return false
 	}
 
 	if err := layout.EnsureDirs(); err != nil {
-		return
+		return false
 	}
 	st, err := store.Open(layout.DBPath)
 	if err != nil {
-		return
+		return false
 	}
 	defer st.Close()
 	dbCtx, dbCancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer dbCancel()
+	rec.ExecToken = ""
 	_ = st.InsertToolCallPre(dbCtx, rec)
+	return false
 }
 
 func recordSecurityAlertFast(layout *paths.Layout, al store.SecurityAlertRecord) {
@@ -997,6 +1489,14 @@ func capUTF8(s string, maxBytes int) string {
 		b = b[:len(b)-1]
 	}
 	return string(b)
+}
+
+func newExecToken() string {
+	var b [12]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return ""
+	}
+	return hex.EncodeToString(b[:])
 }
 
 func syntheticUUID() string {

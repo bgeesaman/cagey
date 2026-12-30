@@ -295,6 +295,8 @@ func parseProcArgs2(buf []byte, info *ClientProcessInfo) {
 			info.CageyToolCallID = strings.TrimSpace(v)
 		case "CAGEY_WORKSPACE":
 			info.CageyWorkspace = strings.TrimSpace(v)
+		case "CAGEY_PROXY_TOKEN":
+			info.CageyProxyToken = strings.TrimSpace(v)
 		case "ANTIGRAVITY_CONVERSATION_ID":
 			info.AgyConversationID = strings.TrimSpace(v)
 		case "ANTIGRAVITY_ROOT_CONVERSATION_ID":

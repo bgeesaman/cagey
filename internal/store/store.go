@@ -2,8 +2,11 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"sort"
@@ -57,7 +60,9 @@ CREATE TABLE IF NOT EXISTS tool_calls (
     hook_decision         TEXT NOT NULL,
     hook_reason           TEXT,
     status                TEXT NOT NULL DEFAULT 'running',
-    error_text            TEXT
+    error_text            TEXT,
+    exec_token            TEXT,
+    exec_consumed         INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_tool_calls_ts ON tool_calls(started_at DESC);
@@ -164,6 +169,28 @@ CREATE TABLE IF NOT EXISTS rule_proposals (
 );
 `
 
+func isSQLiteBusyErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "database is locked") ||
+		strings.Contains(low, "database table is locked") ||
+		strings.Contains(low, "database schema is locked")
+}
+
+func retryOnSQLiteBusy(fn func() error) error {
+	var err error
+	for attempt := 0; attempt < 40; attempt++ {
+		err = fn()
+		if !isSQLiteBusyErr(err) {
+			return err
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	return err
+}
+
 func Open(dbPath string) (*Store, error) {
 	dsn := fmt.Sprintf("file:%s?_busy_timeout=5000&_journal_mode=WAL&_synchronous=NORMAL&_foreign_keys=on", dbPath)
 	db, err := sql.Open("sqlite3", dsn)
@@ -174,12 +201,16 @@ func Open(dbPath string) (*Store, error) {
 	db.SetMaxIdleConns(2)
 
 	for _, pragma := range []string{
+		"PRAGMA busy_timeout=5000;",
 		"PRAGMA journal_mode=WAL;",
 		"PRAGMA synchronous=NORMAL;",
-		"PRAGMA busy_timeout=5000;",
 		"PRAGMA foreign_keys=ON;",
 	} {
-		if _, err := db.Exec(pragma); err != nil {
+		p := pragma
+		if err := retryOnSQLiteBusy(func() error {
+			_, execErr := db.Exec(p)
+			return execErr
+		}); err != nil {
 			_ = db.Close()
 			return nil, fmt.Errorf("exec %s: %w", pragma, err)
 		}
@@ -190,13 +221,87 @@ func Open(dbPath string) (*Store, error) {
 		return nil, fmt.Errorf("chmod 0600 %s: %w", dbPath, err)
 	}
 
-	if _, err := db.Exec(schemaSQL); err != nil {
+	if err := retryOnSQLiteBusy(func() error {
+		_, execErr := db.Exec(schemaSQL)
+		return execErr
+	}); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("init schema: %w", err)
+	}
+	if err := retryOnSQLiteBusy(func() error {
+		return migrateSchema(db)
+	}); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate schema: %w", err)
 	}
 	_ = os.Chmod(dbPath, 0o600)
 
 	return &Store{db: db, dbPath: dbPath}, nil
+}
+
+func isDuplicateColumnErr(err error) bool {
+	return err != nil && strings.Contains(strings.ToLower(err.Error()), "duplicate column name")
+}
+
+func migrateSchema(db *sql.DB) error {
+	cols := make(map[string]bool)
+	rows, err := db.Query(`PRAGMA table_info(tool_calls);`)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			rows.Close()
+			return err
+		}
+		cols[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+
+	if !cols["exec_token"] {
+		if _, err := db.Exec(`ALTER TABLE tool_calls ADD COLUMN exec_token TEXT;`); err != nil && !isDuplicateColumnErr(err) {
+			return err
+		}
+	}
+	if !cols["exec_consumed"] {
+		if _, err := db.Exec(`ALTER TABLE tool_calls ADD COLUMN exec_consumed INTEGER NOT NULL DEFAULT 0;`); err != nil && !isDuplicateColumnErr(err) {
+			return err
+		}
+	}
+	var idxSQL sql.NullString
+	if err := db.QueryRow(`SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_tool_calls_exec_token'`).Scan(&idxSQL); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if !idxSQL.Valid || !strings.Contains(strings.ToUpper(idxSQL.String), "UNIQUE") {
+		if _, err := db.Exec(`UPDATE tool_calls SET exec_token = NULL WHERE exec_token = '';`); err != nil {
+			return err
+		}
+		if _, err := db.Exec(`
+UPDATE tool_calls
+SET exec_consumed = 1, exec_token = NULL
+WHERE exec_token IS NOT NULL
+  AND rowid NOT IN (
+      SELECT MAX(rowid) FROM tool_calls WHERE exec_token IS NOT NULL GROUP BY exec_token
+  );`); err != nil {
+			return err
+		}
+		if _, err := db.Exec(`DROP INDEX IF EXISTS idx_tool_calls_exec_token;`); err != nil {
+			return err
+		}
+		if _, err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_tool_calls_exec_token ON tool_calls(exec_token) WHERE exec_token IS NOT NULL;`); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func OpenReadOnly(dbPath string) (*Store, error) {
@@ -548,9 +653,35 @@ type ToolCallRecord struct {
 	HookReason        string `json:"hookReason,omitempty"`
 	Status            string `json:"status"`
 	ErrorText         string `json:"errorText,omitempty"`
+	ExecToken         string `json:"execToken,omitempty"`
+}
+
+// ScopedToolCallID derives a deterministic session-scoped tool_call_id suffix (`<raw>@<12-hex>`)
+// used when two distinct sessions supply colliding raw tool_call_id values (e.g. `call_1`).
+func ScopedToolCallID(sessionKey, rawToolCallID string) string {
+	sessionKey = strings.TrimSpace(sessionKey)
+	rawToolCallID = strings.TrimSpace(rawToolCallID)
+	if sessionKey == "" || rawToolCallID == "" {
+		return rawToolCallID
+	}
+	sum := sha256.Sum256([]byte(sessionKey))
+	suffix := "@" + hex.EncodeToString(sum[:])[:12]
+	if strings.HasSuffix(rawToolCallID, suffix) {
+		return rawToolCallID
+	}
+	return rawToolCallID + suffix
 }
 
 func (s *Store) InsertToolCallPre(ctx context.Context, tc ToolCallRecord) error {
+	_, err := s.InsertToolCallPreResolved(ctx, tc)
+	return err
+}
+
+// InsertToolCallPreResolved inserts or updates a PreToolUse record and returns the effective
+// tool_call_id persisted in SQLite. When another session already owns raw tc.ToolCallID, the row
+// is stored under ScopedToolCallID(tc.SessionKey, tc.ToolCallID) inside a BEGIN IMMEDIATE
+// transaction so concurrent or sequential sessions never overwrite or invalidate each other's rows.
+func (s *Store) InsertToolCallPreResolved(ctx context.Context, tc ToolCallRecord) (string, error) {
 	if tc.StartedAt == "" {
 		tc.StartedAt = time.Now().UTC().Format(time.RFC3339Nano)
 	}
@@ -577,73 +708,341 @@ func (s *Store) InsertToolCallPre(ctx context.Context, tc ToolCallRecord) error 
 		WorkspacePath:  tc.WorkspacePath,
 		ModelName:      tc.ModelName,
 	}); err != nil {
-		return err
+		return "", err
 	}
-	_, err := s.db.ExecContext(ctx, `
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if tc.ToolCallID != "" && tc.SessionKey != "" && tc.SessionKey != "agy:unknown" {
+		var existingSK string
+		qErr := tx.QueryRowContext(ctx, `SELECT session_key FROM tool_calls WHERE tool_call_id = ?`, tc.ToolCallID).Scan(&existingSK)
+		if qErr == nil {
+			if existingSK != "" && existingSK != "agy:unknown" && existingSK != tc.SessionKey {
+				tc.ToolCallID = ScopedToolCallID(tc.SessionKey, tc.ToolCallID)
+			}
+		} else if !errors.Is(qErr, sql.ErrNoRows) {
+			return "", qErr
+		}
+	}
+
+	_, err = tx.ExecContext(ctx, `
 INSERT INTO tool_calls (
 	tool_call_id, session_key, harness, conversation_id, workspace_path, cwd,
 	step_idx, model_name, user_prompt_preview, started_at, ended_at, duration_ms,
 	tool_name, host_exec, bypass_stripped, target_summary, args_json, hook_decision, hook_reason,
-	status, error_text
-) VALUES (?, ?, ?, NULLIF(?, ''), NULLIF(?, ''), NULLIF(?, ''), ?, NULLIF(?, ''), NULLIF(?, ''), ?, NULLIF(?, ''), ?, ?, ?, ?, NULLIF(?, ''), NULLIF(?, ''), ?, NULLIF(?, ''), ?, NULLIF(?, ''))
+	status, error_text, exec_token
+) VALUES (?, ?, ?, NULLIF(?, ''), NULLIF(?, ''), NULLIF(?, ''), ?, NULLIF(?, ''), NULLIF(?, ''), ?, NULLIF(?, ''), ?, ?, ?, ?, NULLIF(?, ''), NULLIF(?, ''), ?, NULLIF(?, ''), ?, NULLIF(?, ''), NULLIF(?, ''))
 ON CONFLICT(tool_call_id) DO UPDATE SET
-	hook_decision = excluded.hook_decision,
-	hook_reason   = excluded.hook_reason,
-	status        = excluded.status
+	session_key         = CASE WHEN (NULLIF(excluded.exec_token, '') IS NOT NULL OR tool_calls.session_key = 'agy:unknown') AND excluded.session_key != '' THEN excluded.session_key ELSE tool_calls.session_key END,
+	harness             = CASE WHEN (NULLIF(excluded.exec_token, '') IS NOT NULL OR tool_calls.session_key = 'agy:unknown') AND excluded.harness != '' THEN excluded.harness ELSE tool_calls.harness END,
+	conversation_id     = CASE WHEN (NULLIF(excluded.exec_token, '') IS NOT NULL OR tool_calls.session_key = 'agy:unknown') THEN excluded.conversation_id ELSE COALESCE(tool_calls.conversation_id, excluded.conversation_id) END,
+	workspace_path      = CASE WHEN (NULLIF(excluded.exec_token, '') IS NOT NULL OR tool_calls.session_key = 'agy:unknown') THEN excluded.workspace_path ELSE COALESCE(tool_calls.workspace_path, excluded.workspace_path) END,
+	cwd                 = CASE WHEN (NULLIF(excluded.exec_token, '') IS NOT NULL OR tool_calls.session_key = 'agy:unknown') THEN excluded.cwd ELSE COALESCE(tool_calls.cwd, excluded.cwd) END,
+	step_idx            = CASE WHEN (NULLIF(excluded.exec_token, '') IS NOT NULL OR tool_calls.session_key = 'agy:unknown') THEN excluded.step_idx ELSE COALESCE(tool_calls.step_idx, excluded.step_idx) END,
+	model_name          = CASE WHEN (NULLIF(excluded.exec_token, '') IS NOT NULL OR tool_calls.session_key = 'agy:unknown') THEN excluded.model_name ELSE COALESCE(tool_calls.model_name, excluded.model_name) END,
+	user_prompt_preview = CASE WHEN (NULLIF(excluded.exec_token, '') IS NOT NULL OR tool_calls.session_key = 'agy:unknown') THEN excluded.user_prompt_preview ELSE COALESCE(tool_calls.user_prompt_preview, excluded.user_prompt_preview) END,
+	started_at          = CASE WHEN (NULLIF(excluded.exec_token, '') IS NOT NULL OR tool_calls.session_key = 'agy:unknown') THEN excluded.started_at ELSE tool_calls.started_at END,
+	ended_at            = CASE WHEN (NULLIF(excluded.exec_token, '') IS NOT NULL OR tool_calls.session_key = 'agy:unknown') THEN NULL ELSE COALESCE(excluded.ended_at, tool_calls.ended_at) END,
+	duration_ms         = CASE WHEN (NULLIF(excluded.exec_token, '') IS NOT NULL OR tool_calls.session_key = 'agy:unknown') THEN NULL ELSE COALESCE(excluded.duration_ms, tool_calls.duration_ms) END,
+	tool_name           = CASE WHEN (NULLIF(excluded.exec_token, '') IS NOT NULL OR tool_calls.session_key = 'agy:unknown') AND excluded.tool_name != '' THEN excluded.tool_name ELSE tool_calls.tool_name END,
+	host_exec           = CASE WHEN (NULLIF(excluded.exec_token, '') IS NOT NULL OR tool_calls.session_key = 'agy:unknown') THEN excluded.host_exec ELSE tool_calls.host_exec END,
+	bypass_stripped     = CASE WHEN (NULLIF(excluded.exec_token, '') IS NOT NULL OR tool_calls.session_key = 'agy:unknown') THEN excluded.bypass_stripped ELSE tool_calls.bypass_stripped END,
+	target_summary      = CASE WHEN (NULLIF(excluded.exec_token, '') IS NOT NULL OR tool_calls.session_key = 'agy:unknown') THEN excluded.target_summary ELSE COALESCE(tool_calls.target_summary, excluded.target_summary) END,
+	args_json           = CASE WHEN (NULLIF(excluded.exec_token, '') IS NOT NULL OR tool_calls.session_key = 'agy:unknown') THEN excluded.args_json ELSE COALESCE(tool_calls.args_json, excluded.args_json) END,
+	hook_decision       = excluded.hook_decision,
+	hook_reason         = excluded.hook_reason,
+	status              = excluded.status,
+	error_text          = CASE WHEN (NULLIF(excluded.exec_token, '') IS NOT NULL OR tool_calls.session_key = 'agy:unknown') THEN NULL ELSE COALESCE(excluded.error_text, tool_calls.error_text) END,
+	exec_consumed       = CASE
+		WHEN NULLIF(excluded.exec_token, '') IS NOT NULL
+		     AND (tool_calls.exec_token IS NULL OR tool_calls.exec_token != excluded.exec_token)
+		THEN 0
+		ELSE tool_calls.exec_consumed
+	END,
+	exec_token          = CASE
+		WHEN NULLIF(excluded.exec_token, '') IS NOT NULL THEN excluded.exec_token
+		WHEN tool_calls.session_key = 'agy:unknown' THEN NULL
+		ELSE tool_calls.exec_token
+	END
 `,
 		tc.ToolCallID, tc.SessionKey, tc.Harness, tc.ConversationID, tc.WorkspacePath, tc.Cwd,
 		tc.StepIdx, tc.ModelName, tc.UserPromptPreview, tc.StartedAt, tc.EndedAt, tc.DurationMs,
 		tc.ToolName, hostExec, stripped, tc.TargetSummary, tc.ArgsJSON, tc.HookDecision, tc.HookReason,
-		tc.Status, tc.ErrorText,
+		tc.Status, tc.ErrorText, tc.ExecToken,
 	)
-	return err
+	if err != nil {
+		return "", err
+	}
+	if err := tx.Commit(); err != nil {
+		return "", err
+	}
+	return tc.ToolCallID, nil
+}
+
+// ConsumeExecTokenFast atomically marks a live unconsumed allow-decision exec_token as consumed,
+// returning (true, nil) strictly when exactly one row transitioned from exec_consumed = 0 to 1.
+func (s *Store) ConsumeExecTokenFast(ctx context.Context, token string) (bool, error) {
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return false, nil
+	}
+	res, err := s.db.ExecContext(ctx, `
+UPDATE tool_calls
+SET exec_consumed = 1
+WHERE exec_token = ? AND exec_consumed = 0 AND hook_decision = 'allow' AND ended_at IS NULL
+`, token)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n == 1, nil
+}
+
+// HasLiveExecToken checks (without consuming) whether token corresponds to a live, unconsumed,
+// allowed tool_calls row matching (harness, sessionID, toolCallID, workspacePath, cwd).
+func (s *Store) HasLiveExecToken(ctx context.Context, token, harness, sessionID, toolCallID, workspacePath, cwd string) bool {
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return false
+	}
+	var recToolCallID, recSessionKey, recHarness, recConvID, recWS, recCwd string
+	err := s.db.QueryRowContext(ctx, `
+SELECT tool_call_id, session_key, harness, COALESCE(conversation_id, ''), COALESCE(workspace_path, ''), COALESCE(cwd, '')
+FROM tool_calls
+WHERE exec_token = ? AND exec_consumed = 0 AND hook_decision = 'allow' AND ended_at IS NULL
+LIMIT 1
+`, token).Scan(&recToolCallID, &recSessionKey, &recHarness, &recConvID, &recWS, &recCwd)
+	if err != nil {
+		return false
+	}
+	if strings.TrimSpace(harness) != "" && recHarness != strings.TrimSpace(harness) {
+		return false
+	}
+	wantSess := strings.TrimSpace(sessionID)
+	gotSess := strings.TrimSpace(recConvID)
+	if gotSess == "" {
+		gotSess = "default"
+	}
+	if wantSess == "" {
+		wantSess = "default"
+	}
+	if gotSess != wantSess {
+		return false
+	}
+	wantTC := strings.TrimSpace(toolCallID)
+	if wantTC != "" && !strings.HasPrefix(wantTC, "syn-") {
+		gotTC := strings.TrimSpace(recToolCallID)
+		if gotTC != wantTC && gotTC != ScopedToolCallID(recSessionKey, wantTC) {
+			return false
+		}
+	}
+	if paths.RealPathClean(recWS) != paths.RealPathClean(workspacePath) {
+		return false
+	}
+	if paths.RealPathClean(recCwd) != paths.RealPathClean(cwd) {
+		return false
+	}
+	return true
+}
+
+// ConsumeExecToken atomically marks an unconsumed exec_token as consumed and returns its ToolCallRecord.
+func (s *Store) ConsumeExecToken(ctx context.Context, token string) (*ToolCallRecord, bool, error) {
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return nil, false, nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.QueryContext(ctx, `
+SELECT tool_call_id, session_key, harness, conversation_id, workspace_path, cwd,
+       step_idx, model_name, user_prompt_preview, started_at, ended_at, duration_ms,
+       tool_name, host_exec, bypass_stripped, target_summary, args_json, hook_decision, hook_reason,
+       status, error_text
+FROM tool_calls
+WHERE exec_token = ? AND exec_consumed = 0 AND hook_decision = 'allow' AND ended_at IS NULL
+LIMIT 1
+`, token)
+	if err != nil {
+		return nil, false, err
+	}
+	if !rows.Next() {
+		rowErr := rows.Err()
+		rows.Close()
+		return nil, false, rowErr
+	}
+	tc, err := scanToolCallRow(rows)
+	rows.Close()
+	if err != nil {
+		return nil, false, err
+	}
+
+	res, err := tx.ExecContext(ctx, `
+UPDATE tool_calls
+SET exec_consumed = 1
+WHERE tool_call_id = ? AND exec_consumed = 0 AND hook_decision = 'allow' AND ended_at IS NULL
+`, tc.ToolCallID)
+	if err != nil {
+		return nil, false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return nil, false, err
+	}
+	if n != 1 {
+		return nil, false, nil
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, false, err
+	}
+	return &tc, true, nil
 }
 
 func (s *Store) FinalizeToolCallPost(ctx context.Context, toolCallID string, endedAt time.Time, errorText string) error {
+	return s.FinalizeToolCallPostForSession(ctx, toolCallID, "", endedAt, errorText)
+}
+
+// FinalizeToolCallPostForSession finalizes a tool_calls row on PostToolUse while scoping
+// lookup and placeholder insertion by sessionKey so a PostToolUse event from one session
+// can never finalize or invalidate another session's overlapping tool call.
+func (s *Store) FinalizeToolCallPostForSession(ctx context.Context, toolCallID, sessionKey string, endedAt time.Time, errorText string) error {
+	toolCallID = strings.TrimSpace(toolCallID)
+	sessionKey = strings.TrimSpace(sessionKey)
 	if endedAt.IsZero() {
 		endedAt = time.Now().UTC()
 	}
 	endStr := endedAt.UTC().Format(time.RFC3339Nano)
 
-	var startedStr, curStatus string
-	err := s.db.QueryRowContext(ctx, `SELECT started_at, status FROM tool_calls WHERE tool_call_id = ?`, toolCallID).Scan(&startedStr, &curStatus)
-	var durMs *int64
-	if err == nil {
-		if st, pErr := time.Parse(time.RFC3339Nano, startedStr); pErr == nil {
-			d := endedAt.Sub(st).Milliseconds()
-			if d < 0 {
-				d = 0
+	computeOutcome := func(startedStr, curStatus string) (*int64, string) {
+		var durMs *int64
+		if startedStr != "" {
+			if st, pErr := time.Parse(time.RFC3339Nano, startedStr); pErr == nil {
+				d := endedAt.Sub(st).Milliseconds()
+				if d < 0 {
+					d = 0
+				}
+				durMs = &d
 			}
-			durMs = &d
 		}
+		status := "ok"
+		if curStatus == "denied" {
+			status = "denied"
+		} else if strings.TrimSpace(errorText) != "" {
+			status = "error"
+		}
+		return durMs, status
 	}
 
-	status := "ok"
-	if curStatus == "denied" {
-		status = "denied"
-	} else if strings.TrimSpace(errorText) != "" {
-		status = "error"
-	}
-
-	res, err := s.db.ExecContext(ctx, `
-UPDATE tool_calls
-SET ended_at = ?, duration_ms = COALESCE(?, duration_ms), status = ?, error_text = NULLIF(?, '')
-WHERE tool_call_id = ?
-`, endStr, durMs, status, errorText, toolCallID)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	n, _ := res.RowsAffected()
-	if n == 0 {
-		_, err = s.db.ExecContext(ctx, `
+	defer func() { _ = tx.Rollback() }()
+
+	if sessionKey == "" {
+		var startedStr, curStatus string
+		_ = tx.QueryRowContext(ctx, `SELECT started_at, status FROM tool_calls WHERE tool_call_id = ?`, toolCallID).Scan(&startedStr, &curStatus)
+		durMs, status := computeOutcome(startedStr, curStatus)
+		res, err := tx.ExecContext(ctx, `
+UPDATE tool_calls
+SET ended_at = ?, duration_ms = COALESCE(?, duration_ms), status = ?, error_text = NULLIF(?, ''), exec_consumed = 1
+WHERE tool_call_id = ?
+`, endStr, durMs, status, errorText, toolCallID)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			_, err = tx.ExecContext(ctx, `
 INSERT INTO tool_calls (
 	tool_call_id, session_key, harness, started_at, ended_at, duration_ms,
-	tool_name, hook_decision, status, error_text
-) VALUES (?, 'agy:unknown', 'agy', ?, ?, 0, 'unknown', 'allow', ?, NULLIF(?, ''))
+	tool_name, hook_decision, status, error_text, exec_consumed
+) VALUES (?, 'agy:unknown', 'agy', ?, ?, 0, 'unknown', 'allow', ?, NULLIF(?, ''), 1)
 `, toolCallID, endStr, endStr, status, errorText)
+			if err != nil {
+				return err
+			}
+		}
+		return tx.Commit()
+	}
+
+	scopedID := ScopedToolCallID(sessionKey, toolCallID)
+	if scopedID != "" && scopedID != toolCallID {
+		var startedStr, curStatus string
+		if qErr := tx.QueryRowContext(ctx, `
+SELECT started_at, status FROM tool_calls WHERE tool_call_id = ? AND session_key = ?
+`, scopedID, sessionKey).Scan(&startedStr, &curStatus); qErr == nil {
+			durMs, status := computeOutcome(startedStr, curStatus)
+			if _, err := tx.ExecContext(ctx, `
+UPDATE tool_calls
+SET ended_at = ?, duration_ms = COALESCE(?, duration_ms), status = ?, error_text = NULLIF(?, ''), exec_consumed = 1
+WHERE tool_call_id = ? AND session_key = ?
+`, endStr, durMs, status, errorText, scopedID, sessionKey); err != nil {
+				return err
+			}
+			return tx.Commit()
+		} else if !errors.Is(qErr, sql.ErrNoRows) {
+			return qErr
+		}
+	}
+
+	var existingSK, startedStr, curStatus string
+	qErr := tx.QueryRowContext(ctx, `
+SELECT session_key, started_at, status FROM tool_calls WHERE tool_call_id = ?
+`, toolCallID).Scan(&existingSK, &startedStr, &curStatus)
+	if qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
+		return qErr
+	}
+
+	if qErr == nil && (existingSK == sessionKey || existingSK == "agy:unknown") {
+		durMs, status := computeOutcome(startedStr, curStatus)
+		res, err := tx.ExecContext(ctx, `
+UPDATE tool_calls
+SET ended_at = ?, duration_ms = COALESCE(?, duration_ms), status = ?, error_text = NULLIF(?, ''), exec_consumed = 1
+WHERE tool_call_id = ? AND (session_key = ? OR session_key = 'agy:unknown')
+`, endStr, durMs, status, errorText, toolCallID, sessionKey)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			return tx.Commit()
+		}
+	}
+
+	placeholderID := toolCallID
+	if qErr == nil && existingSK != sessionKey && existingSK != "agy:unknown" {
+		placeholderID = scopedID
+	}
+	harness := "agy"
+	if h, _, ok := strings.Cut(sessionKey, ":"); ok && h != "" {
+		harness = h
+	}
+	_, status := computeOutcome("", "")
+	if _, err := tx.ExecContext(ctx, `
+INSERT INTO tool_calls (
+	tool_call_id, session_key, harness, started_at, ended_at, duration_ms,
+	tool_name, hook_decision, status, error_text, exec_consumed
+) VALUES (?, ?, ?, ?, ?, 0, 'unknown', 'allow', ?, NULLIF(?, ''), 1)
+ON CONFLICT(tool_call_id) DO UPDATE SET
+	ended_at = excluded.ended_at,
+	duration_ms = COALESCE(tool_calls.duration_ms, excluded.duration_ms),
+	status = CASE WHEN tool_calls.status = 'denied' THEN 'denied' ELSE excluded.status END,
+	error_text = COALESCE(excluded.error_text, tool_calls.error_text),
+	exec_consumed = 1
+WHERE tool_calls.session_key = excluded.session_key
+`, placeholderID, sessionKey, harness, endStr, endStr, status, errorText); err != nil {
 		return err
 	}
-	return nil
+	return tx.Commit()
 }
 
 type QueryToolCallsFilter struct {

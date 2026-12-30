@@ -109,15 +109,16 @@ const (
 )
 
 type flight struct {
-	id          string
-	coalesceKey string
-	req         PromptRequest
-	createdAt   time.Time
-	active      bool
-	expiresAt   time.Time
-	timer       *time.Timer
-	waiters     int
-	doneCh      chan struct{}
+	id             string
+	coalesceKey    string
+	req            PromptRequest
+	createdAt      time.Time
+	callerDeadline time.Time
+	active         bool
+	expiresAt      time.Time
+	timer          *time.Timer
+	waiters        int
+	doneCh         chan struct{}
 
 	outcome      outcomeKind
 	promptSource string
@@ -135,10 +136,11 @@ type EventCallbacks struct {
 }
 
 type Manager struct {
-	mu       sync.Mutex
-	trustEng *trust.Engine
-	timeout  time.Duration
-	cb       EventCallbacks
+	mu          sync.Mutex
+	trustEng    *trust.Engine
+	timeout     time.Duration
+	toolTimeout time.Duration
+	cb          EventCallbacks
 
 	seq       atomic.Uint64
 	coalesced map[string]*flight
@@ -154,13 +156,25 @@ func NewManager(trustEng *trust.Engine, timeout time.Duration, cb EventCallbacks
 		timeout = 25 * time.Second
 	}
 	return &Manager{
-		trustEng:  trustEng,
-		timeout:   timeout,
-		cb:        cb,
-		coalesced: make(map[string]*flight),
-		byID:      make(map[string]*flight),
-		tickets:   make(map[string]preToolTicket),
+		trustEng:    trustEng,
+		timeout:     timeout,
+		toolTimeout: timeout,
+		cb:          cb,
+		coalesced:   make(map[string]*flight),
+		byID:        make(map[string]*flight),
+		tickets:     make(map[string]preToolTicket),
 	}
+}
+
+// SetToolTimeout configures a separate (typically longer) approval timeout for
+// interactive tool, MCP, git push, and host-command prompts vs L7 HTTP proxy prompts.
+func (m *Manager) SetToolTimeout(d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	m.mu.Lock()
+	m.toolTimeout = d
+	m.mu.Unlock()
 }
 
 func (m *Manager) Close() {
@@ -252,7 +266,7 @@ func (m *Manager) RequestGenericApprovalWithRule(ctx context.Context, req Prompt
 			return false, ActionDenyOnce, nil, src
 		}
 	}
-	f, _, err := m.joinOrCreateFlight(req)
+	f, _, err := m.joinOrCreateFlight(ctx, req)
 	if err != nil {
 		return false, ActionDenyOnce, nil, "prompt:shutdown"
 	}
@@ -288,7 +302,7 @@ func (m *Manager) RequestHTTPApproval(ctx context.Context, req PromptRequest) tr
 			return dec
 		}
 
-		f, isPrimary, err := m.joinOrCreateFlight(req)
+		f, isPrimary, err := m.joinOrCreateFlight(ctx, req)
 		if err != nil {
 			return trust.EvalDecision{
 				Action:         trust.ActionDeny,
@@ -355,12 +369,16 @@ func (m *Manager) RequestHTTPApproval(ctx context.Context, req PromptRequest) tr
 	}
 }
 
-func (m *Manager) joinOrCreateFlight(req PromptRequest) (*flight, bool, error) {
+func (m *Manager) joinOrCreateFlight(ctx context.Context, req PromptRequest) (*flight, bool, error) {
 	coalesceDiscriminator := strings.ToLower(req.Host)
 	if req.Kind != KindHTTPRequest {
 		coalesceDiscriminator = string(req.Kind) + ":" + req.ToolName + ":" + req.Summary
 	}
 	key := req.SessionKey + "\x00" + coalesceDiscriminator
+	dl, hasDL := ctx.Deadline()
+	if hasDL {
+		dl = dl.UTC()
+	}
 
 	var activatedSnap *PendingSnapshot
 	m.mu.Lock()
@@ -370,18 +388,24 @@ func (m *Manager) joinOrCreateFlight(req PromptRequest) (*flight, bool, error) {
 	}
 	if existing, ok := m.coalesced[key]; ok {
 		existing.waiters++
+		if !hasDL {
+			existing.callerDeadline = time.Time{}
+		} else if !existing.callerDeadline.IsZero() && dl.After(existing.callerDeadline) {
+			existing.callerDeadline = dl
+		}
 		m.mu.Unlock()
 		return existing, false, nil
 	}
 
 	id := fmt.Sprintf("req-%d", m.seq.Add(1))
 	f := &flight{
-		id:          id,
-		coalesceKey: key,
-		req:         req,
-		createdAt:   time.Now().UTC(),
-		waiters:     1,
-		doneCh:      make(chan struct{}),
+		id:             id,
+		coalesceKey:    key,
+		req:            req,
+		createdAt:      time.Now().UTC(),
+		callerDeadline: dl,
+		waiters:        1,
+		doneCh:         make(chan struct{}),
 	}
 	m.coalesced[key] = f
 	m.byID[id] = f
@@ -402,11 +426,23 @@ func (m *Manager) joinOrCreateFlight(req PromptRequest) (*flight, bool, error) {
 
 func (m *Manager) activateLocked(f *flight) PendingSnapshot {
 	now := time.Now().UTC()
+	ttl := m.timeout
+	if f.req.Kind != "" && f.req.Kind != KindHTTPRequest && m.toolTimeout > 0 {
+		ttl = m.toolTimeout
+	}
+	if !f.callerDeadline.IsZero() {
+		if rem := f.callerDeadline.Sub(now); rem < ttl {
+			if rem < time.Millisecond {
+				rem = time.Millisecond
+			}
+			ttl = rem
+		}
+	}
 	f.active = true
-	f.expiresAt = now.Add(m.timeout)
+	f.expiresAt = now.Add(ttl)
 	m.active = f
 	id := f.id
-	f.timer = time.AfterFunc(m.timeout, func() {
+	f.timer = time.AfterFunc(ttl, func() {
 		m.handleTimeout(id)
 	})
 	return snapshotFlightLocked(f, now)

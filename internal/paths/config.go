@@ -11,7 +11,8 @@ import (
 )
 
 type ApprovalConfig struct {
-	TimeoutSeconds int `yaml:"timeout_seconds" json:"timeout_seconds"`
+	TimeoutSeconds     int `yaml:"timeout_seconds" json:"timeout_seconds"`
+	ToolTimeoutSeconds int `yaml:"tool_timeout_seconds" json:"tool_timeout_seconds"`
 }
 
 type BypassConfig struct {
@@ -46,7 +47,8 @@ func DefaultConfig() Config {
 			DefaultMinutes: 5,
 		},
 		Approval: ApprovalConfig{
-			TimeoutSeconds: 25,
+			TimeoutSeconds:     25,
+			ToolTimeoutSeconds: 180,
 		},
 		Logging: LoggingConfig{
 			MaxBodyBytes:          262144,
@@ -100,6 +102,9 @@ func (c *Config) Normalize() {
 	}
 	if c.Approval.TimeoutSeconds <= 0 {
 		c.Approval.TimeoutSeconds = def.Approval.TimeoutSeconds
+	}
+	if c.Approval.ToolTimeoutSeconds <= 0 {
+		c.Approval.ToolTimeoutSeconds = def.Approval.ToolTimeoutSeconds
 	}
 	if c.Logging.MaxBodyBytes <= 0 {
 		c.Logging.MaxBodyBytes = def.Logging.MaxBodyBytes

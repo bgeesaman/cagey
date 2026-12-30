@@ -142,13 +142,29 @@ public enum MacFormat {
 
 extension ISO8601DateFormatter {
     public static func cageyFlexible(_ raw: String) -> Date? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
         let f1 = ISO8601DateFormatter()
         f1.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let d = f1.date(from: raw) {
+        if let d = f1.date(from: trimmed) {
             return d
+        }
+        // Go's time.RFC3339Nano can emit >3 fractional digits (e.g. 9-digit nanoseconds),
+        // which Foundation's ISO8601DateFormatter may reject; truncate fractional part to 3 digits.
+        if let dotIdx = trimmed.firstIndex(of: ".") {
+            let afterDot = trimmed.index(after: dotIdx)
+            if let tzIdx = trimmed[afterDot...].firstIndex(where: { $0 == "Z" || $0 == "z" || $0 == "+" || $0 == "-" }) {
+                let frac = trimmed[afterDot..<tzIdx]
+                if frac.count > 3 {
+                    let norm = String(trimmed[..<afterDot]) + String(frac.prefix(3)) + String(trimmed[tzIdx...])
+                    if let d = f1.date(from: norm) {
+                        return d
+                    }
+                }
+            }
         }
         let f2 = ISO8601DateFormatter()
         f2.formatOptions = [.withInternetDateTime]
-        return f2.date(from: raw)
+        return f2.date(from: trimmed)
     }
 }

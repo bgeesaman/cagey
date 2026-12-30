@@ -109,6 +109,10 @@ codex_hooks = true
 			t.Fatalf("missing agy plugin file %s: %v", rel, err)
 		}
 	}
+	agyPluginHooks, _ := os.ReadFile(filepath.Join(geminiDir, "config", "plugins", "cagey", "hooks.json"))
+	if !strings.Contains(string(agyPluginHooks), `"timeout": 240`) {
+		t.Fatalf("expected PreToolUse timeout 240 in agy plugin hooks.json:\n%s", string(agyPluginHooks))
+	}
 
 	// Verify 2: Claude settings has sandbox.enabled=false and cagey PreToolUse FIRST before user-hook
 	clSettings, _ := os.ReadFile(filepath.Join(claudeDir, "settings.json"))
@@ -117,6 +121,9 @@ codex_hooks = true
 	idxUser := strings.Index(clStr, "echo user-hook")
 	if idxCagey < 0 || idxUser < 0 || idxCagey > idxUser {
 		t.Fatalf("expected cagey PreToolUse before user-hook in claude settings:\n%s", clStr)
+	}
+	if !strings.Contains(clStr, `"timeout": 240`) {
+		t.Fatalf("expected PreToolUse timeout 240 in claude settings.json:\n%s", clStr)
 	}
 	if strings.Contains(clStr, `"mcpServers"`) {
 		t.Fatalf("did not expect mcpServers inside claude settings.json (must live in .claude.json):\n%s", clStr)
@@ -127,6 +134,10 @@ codex_hooks = true
 	}
 
 	// Verify 3: Codex config.toml has top-level sandbox_mode = "danger-full-access" and [mcp_servers.cagey]
+	cxHooks, _ := os.ReadFile(filepath.Join(codexDir, "hooks.json"))
+	if !strings.Contains(string(cxHooks), `"timeout": 240`) {
+		t.Fatalf("expected PreToolUse timeout 240 in codex hooks.json:\n%s", string(cxHooks))
+	}
 	cxTOML, _ := os.ReadFile(filepath.Join(codexDir, "config.toml"))
 	if !strings.HasPrefix(strings.TrimSpace(string(cxTOML)), "# cagey top-level") || !strings.Contains(string(cxTOML), `[mcp_servers.cagey]`) {
 		t.Fatalf("unexpected codex config.toml:\n%s", string(cxTOML))
@@ -463,5 +474,79 @@ func TestOmpAndPiSessionTitleSyncFromJSONL(t *testing.T) {
 	}
 	if gotCx := st.GetSessionDisplayName(ctx, "codex:conv:"+codexUUID, codexUUID); gotCx != "Codex Migration Plan" {
 		t.Fatalf("expected Codex thread_name 'Codex Migration Plan', got %q", gotCx)
+	}
+}
+
+func TestRefreshExistingHookTimeoutsUpgradesLegacy60OnlyOnCageyPreToolUse(t *testing.T) {
+	tmp := t.TempDir()
+	fakeHome := filepath.Join(tmp, "home")
+	agyHooks := filepath.Join(fakeHome, ".gemini", "config", "plugins", "cagey", "hooks.json")
+	clSettings := filepath.Join(fakeHome, ".claude", "settings.json")
+	cxHooks := filepath.Join(fakeHome, ".codex", "hooks.json") // intentionally NOT created (uninitialized!)
+
+	for _, dir := range []string{filepath.Dir(agyHooks), filepath.Dir(clSettings)} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Setenv(paths.EnvGeminiHome, "")
+	t.Setenv(paths.EnvAgyHome, "")
+	t.Setenv(paths.EnvClaudeHome, "")
+	t.Setenv(paths.EnvCodexHome, "")
+
+	if err := os.WriteFile(agyHooks, []byte(`{
+  "cagey": {
+    "PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": "/opt/homebrew/bin/cagey hook --harness=agy", "timeout": 60}]}],
+    "PostToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": "/opt/homebrew/bin/cagey hook --harness=agy", "timeout": 10}]}]
+  }
+}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(clSettings, []byte(`{
+  "hooks": {
+    "PreToolUse": [
+      {"matcher": "*", "hooks": [{"type": "command", "command": "cagey hook --harness=claude", "timeout": 60}]},
+      {"matcher": "Write", "hooks": [{"type": "command", "command": "echo user-hook", "timeout": 60}]},
+      {"matcher": "*", "hooks": [{"type": "command", "command": "my-tool hook --harness=claude", "timeout": 60}]},
+      {"matcher": "*", "hooks": [{"type": "command", "command": "'/Users/dev/cagey-tools/other' hook --harness=claude", "timeout": 60}]}
+    ],
+    "PostToolUse": [
+      {"matcher": "*", "hooks": [{"type": "command", "command": "cagey hook --harness=claude", "timeout": 10}]}
+    ]
+  }
+}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	RefreshExistingHookTimeouts(fakeHome)
+
+	agyAfter, err := os.ReadFile(agyHooks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(agyAfter), `"timeout": 240`) || !strings.Contains(string(agyAfter), `"timeout": 10`) || strings.Contains(string(agyAfter), `"timeout": 60`) {
+		t.Fatalf("unexpected refreshed agy hooks.json:\n%s", string(agyAfter))
+	}
+
+	clAfter, err := os.ReadFile(clSettings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(string(clAfter), `"timeout": 240`) != 1 || strings.Count(string(clAfter), `"timeout": 60`) != 3 || !strings.Contains(string(clAfter), `"timeout": 10`) {
+		t.Fatalf("expected strictly 1 cagey PreToolUse upgraded to 240 while all 3 unrelated user hooks stayed 60 and PostToolUse stayed 10:\n%s", string(clAfter))
+	}
+
+	// Verify bundled plugins/cagey/hooks.json also uses 240s PreToolUse timeout
+	bundledHooks, err := os.ReadFile(filepath.Join("..", "..", "plugins", "cagey", "hooks.json"))
+	if err != nil {
+		t.Fatalf("read bundled plugins/cagey/hooks.json: %v", err)
+	}
+	if !strings.Contains(string(bundledHooks), `"timeout": 240`) || strings.Contains(string(bundledHooks), `"timeout": 60`) {
+		t.Fatalf("expected bundled plugins/cagey/hooks.json to use PreToolUse timeout 240:\n%s", string(bundledHooks))
+	}
+
+	if _, err := os.Stat(cxHooks); !os.IsNotExist(err) {
+		t.Fatalf("RefreshExistingHookTimeouts must not touch uninitialized codex dir!")
 	}
 }

@@ -234,3 +234,52 @@ func acceptDiscardLoop(ln net.Listener) {
 		_ = c.Close()
 	}
 }
+
+func TestSecurityRegressionM1CompileWriteProtectsCageyBinary(t *testing.T) {
+	tmp := t.TempDir()
+	layout, err := paths.NewLayout(filepath.Join(tmp, "cagey-home"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws := filepath.Join(tmp, "workspace")
+	if err := os.MkdirAll(ws, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	realBin := filepath.Join(ws, "cagey-bin")
+	if err := os.WriteFile(realBin, []byte("bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkBin := filepath.Join(ws, "cagey")
+	if err := os.Symlink(realBin, linkBin); err != nil {
+		t.Fatal(err)
+	}
+
+	sb, err := Compile(CompileInput{
+		SessionID:       "sess-m1",
+		Layout:          layout,
+		UserHome:        filepath.Join(tmp, "home"),
+		WorkspaceRoots:  []string{ws},
+		SessionTmpDir:   filepath.Join(tmp, "sess-tmp"),
+		ProxyPort:       11111,
+		CageyBinaryPath: linkBin,
+	})
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+
+	canonReal := paths.RealPathClean(realBin)
+	cleanLink := filepath.Clean(linkBin)
+	wantDenyReal := fmt.Sprintf("(deny file-write* (literal %s))", sbplQuote(canonReal))
+	wantDenyLink := fmt.Sprintf("(deny file-write* (literal %s))", sbplQuote(cleanLink))
+	wsAllow := fmt.Sprintf("(subpath %s)", sbplQuote(paths.RealPathClean(ws)))
+
+	wsIdx := strings.Index(sb, wsAllow)
+	denyRealIdx := strings.Index(sb, wantDenyReal)
+	denyLinkIdx := strings.Index(sb, wantDenyLink)
+	if wsIdx < 0 || denyRealIdx < 0 || denyLinkIdx < 0 {
+		t.Fatalf("M-1 regression: missing workspace allow or cageyBin write-deny in SBPL:\n%s", sb)
+	}
+	if denyRealIdx < wsIdx || denyLinkIdx < wsIdx {
+		t.Fatalf("M-1 regression: cageyBin (deny file-write*) must appear AFTER workspace read-write allow so it overrides workspace write access")
+	}
+}

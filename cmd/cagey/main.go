@@ -24,14 +24,21 @@ import (
 
 // Optional subcommand hooks wired as M2 and M3 packages are added.
 var (
-	version         = "0.2.0"
+	version         = "0.3.0"
 	subcommandHooks = map[string]func([]string) error{}
 	daemonAttachFns []func(*daemon.Daemon) error
 )
 
 func main() {
-	if len(os.Args) > 1 && os.Args[1] == "exec" {
-		os.Exit(cmdExec(os.Args[2:]))
+	if len(os.Args) > 1 {
+		switch {
+		case os.Args[1] == "exec":
+			os.Exit(cmdExec(os.Args[2:]))
+		case os.Args[1] == "-c", os.Args[1] == "-x", strings.HasPrefix(os.Args[1], "-x="),
+			os.Args[1] == "--exec-token", strings.HasPrefix(os.Args[1], "--exec-token="),
+			os.Args[1] == "-exec-token", strings.HasPrefix(os.Args[1], "-exec-token="):
+			os.Exit(cmdExec(os.Args[1:]))
+		}
 	}
 	if err := run(os.Args[1:]); err != nil {
 		fmt.Fprintf(os.Stderr, "cagey: %v\n", err)
@@ -94,6 +101,7 @@ Usage:
   cagey uninstall [--harness agy,claude,codex,omp,pi] [--skip-keychain]
   cagey daemon [start|stop|restart|status] [--no-ui] [--config <path>]
   cagey exec [--harness <h>] [--session <id>] [--tool-call-id <tid>] [--workspace <dir>] [--cwd <dir>] [-c <cmd> | -- <prog> [args...]]
+  cagey -c <cmd> [-x <token>]
   cagey ssh-proxy [--session <id>] [--harness <h>] <host> <port>
   cagey status [--json]
   cagey mode [active|lockdown] [--json]
@@ -112,63 +120,226 @@ Usage:
 }
 
 func cmdExec(args []string) int {
-	var harnessName, sessionID, toolCallID, workspacePath, cwd, shellCmd string
-	var noAutoStart bool
+	return runCmdExec(context.Background(), args, execbox.Options{})
+}
+
+func isExecTokenFlag(s string) bool {
+	return s == "-x" || s == "--exec-token" || s == "-exec-token" ||
+		strings.HasPrefix(s, "-x=") || strings.HasPrefix(s, "--exec-token=") || strings.HasPrefix(s, "-exec-token=")
+}
+
+func runCmdExec(ctx context.Context, args []string, baseOpts execbox.Options) int {
+	stderr := baseOpts.Stderr
+	if stderr == nil {
+		stderr = os.Stderr
+	}
+
+	// Pre-scan flags before `--` so any parse error when `-x` / `--exec-token` is present
+	// anywhere on the command line strictly fails closed (ExitFailClosed = 77).
+	sawExecToken := baseOpts.ExecTokenProvided || strings.TrimSpace(baseOpts.ExecToken) != ""
+	for j := 0; j < len(args); j++ {
+		aj := args[j]
+		if aj == "--" {
+			break
+		}
+		if isExecTokenFlag(aj) {
+			sawExecToken = true
+			if (aj == "-x" || aj == "--exec-token" || aj == "-exec-token") && j+1 < len(args) && !isExecTokenFlag(args[j+1]) {
+				j++
+			}
+			continue
+		}
+		switch aj {
+		case "-c", "--harness", "-harness",
+			"--session", "-session",
+			"--tool-call-id", "-tool-call-id",
+			"--workspace", "-workspace",
+			"--cwd", "-cwd":
+			if j+1 < len(args) && !isExecTokenFlag(args[j+1]) {
+				j++
+			}
+		}
+	}
+
+	failCode := func() int {
+		if sawExecToken {
+			return execbox.ExitFailClosed
+		}
+		return 2
+	}
+
+	var harnessName, sessionID, toolCallID, workspacePath, cwd, shellCmd, execToken string
+	var shellCmdProvided, execTokenProvided bool
+	noAutoStart := baseOpts.NoAutoStart
 	var argv []string
 
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if a == "--" {
-			argv = args[i+1:]
+			argv = append(argv, args[i+1:]...)
 			break
 		}
 		switch {
-		case a == "--no-autostart":
+		case a == "--no-autostart" || a == "-no-autostart":
 			noAutoStart = true
-		case a == "-c" && i+1 < len(args):
+		case a == "-c":
+			if shellCmdProvided || baseOpts.ShellCommandProvided {
+				fmt.Fprintln(stderr, "cagey exec: duplicate -c flag is not allowed")
+				return failCode()
+			}
+			if i+1 >= len(args) {
+				fmt.Fprintln(stderr, "cagey exec: flag -c requires a command argument")
+				return failCode()
+			}
 			i++
 			shellCmd = args[i]
-		case (a == "--harness" || a == "-harness") && i+1 < len(args):
+			shellCmdProvided = true
+		case strings.HasPrefix(a, "-c="):
+			if shellCmdProvided || baseOpts.ShellCommandProvided {
+				fmt.Fprintln(stderr, "cagey exec: duplicate -c flag is not allowed")
+				return failCode()
+			}
+			shellCmd = strings.TrimPrefix(a, "-c=")
+			shellCmdProvided = true
+		case a == "-x" || a == "--exec-token" || a == "-exec-token":
+			sawExecToken = true
+			if execTokenProvided || baseOpts.ExecTokenProvided {
+				fmt.Fprintln(stderr, "cagey exec: fail-closed: duplicate exec token (-x) flag is not allowed")
+				return execbox.ExitFailClosed
+			}
+			execTokenProvided = true
+			if i+1 >= len(args) {
+				fmt.Fprintf(stderr, "cagey exec: fail-closed: flag %s requires a token argument\n", a)
+				return execbox.ExitFailClosed
+			}
+			i++
+			execToken = args[i]
+		case strings.HasPrefix(a, "-x="):
+			sawExecToken = true
+			if execTokenProvided || baseOpts.ExecTokenProvided {
+				fmt.Fprintln(stderr, "cagey exec: fail-closed: duplicate exec token (-x) flag is not allowed")
+				return execbox.ExitFailClosed
+			}
+			execTokenProvided = true
+			execToken = strings.TrimPrefix(a, "-x=")
+		case strings.HasPrefix(a, "--exec-token="):
+			sawExecToken = true
+			if execTokenProvided || baseOpts.ExecTokenProvided {
+				fmt.Fprintln(stderr, "cagey exec: fail-closed: duplicate exec token (-x) flag is not allowed")
+				return execbox.ExitFailClosed
+			}
+			execTokenProvided = true
+			execToken = strings.TrimPrefix(a, "--exec-token=")
+		case strings.HasPrefix(a, "-exec-token="):
+			sawExecToken = true
+			if execTokenProvided || baseOpts.ExecTokenProvided {
+				fmt.Fprintln(stderr, "cagey exec: fail-closed: duplicate exec token (-x) flag is not allowed")
+				return execbox.ExitFailClosed
+			}
+			execTokenProvided = true
+			execToken = strings.TrimPrefix(a, "-exec-token=")
+		case a == "--harness" || a == "-harness":
+			if i+1 >= len(args) || isExecTokenFlag(args[i+1]) {
+				fmt.Fprintf(stderr, "cagey exec: flag %s requires an argument\n", a)
+				return failCode()
+			}
 			i++
 			harnessName = args[i]
 		case strings.HasPrefix(a, "--harness="):
 			harnessName = strings.TrimPrefix(a, "--harness=")
-		case (a == "--session" || a == "-session") && i+1 < len(args):
+		case strings.HasPrefix(a, "-harness="):
+			harnessName = strings.TrimPrefix(a, "-harness=")
+		case a == "--session" || a == "-session":
+			if i+1 >= len(args) || isExecTokenFlag(args[i+1]) {
+				fmt.Fprintf(stderr, "cagey exec: flag %s requires an argument\n", a)
+				return failCode()
+			}
 			i++
 			sessionID = args[i]
 		case strings.HasPrefix(a, "--session="):
 			sessionID = strings.TrimPrefix(a, "--session=")
-		case (a == "--tool-call-id" || a == "-tool-call-id") && i+1 < len(args):
+		case strings.HasPrefix(a, "-session="):
+			sessionID = strings.TrimPrefix(a, "-session=")
+		case a == "--tool-call-id" || a == "-tool-call-id":
+			if i+1 >= len(args) || isExecTokenFlag(args[i+1]) {
+				fmt.Fprintf(stderr, "cagey exec: flag %s requires an argument\n", a)
+				return failCode()
+			}
 			i++
 			toolCallID = args[i]
 		case strings.HasPrefix(a, "--tool-call-id="):
 			toolCallID = strings.TrimPrefix(a, "--tool-call-id=")
-		case (a == "--workspace" || a == "-workspace") && i+1 < len(args):
+		case strings.HasPrefix(a, "-tool-call-id="):
+			toolCallID = strings.TrimPrefix(a, "-tool-call-id=")
+		case a == "--workspace" || a == "-workspace":
+			if i+1 >= len(args) || isExecTokenFlag(args[i+1]) {
+				fmt.Fprintf(stderr, "cagey exec: flag %s requires an argument\n", a)
+				return failCode()
+			}
 			i++
 			workspacePath = args[i]
 		case strings.HasPrefix(a, "--workspace="):
 			workspacePath = strings.TrimPrefix(a, "--workspace=")
-		case (a == "--cwd" || a == "-cwd") && i+1 < len(args):
+		case strings.HasPrefix(a, "-workspace="):
+			workspacePath = strings.TrimPrefix(a, "-workspace=")
+		case a == "--cwd" || a == "-cwd":
+			if i+1 >= len(args) || isExecTokenFlag(args[i+1]) {
+				fmt.Fprintf(stderr, "cagey exec: flag %s requires an argument\n", a)
+				return failCode()
+			}
 			i++
 			cwd = args[i]
 		case strings.HasPrefix(a, "--cwd="):
 			cwd = strings.TrimPrefix(a, "--cwd=")
+		case strings.HasPrefix(a, "-cwd="):
+			cwd = strings.TrimPrefix(a, "-cwd=")
+		case strings.HasPrefix(a, "-"):
+			fmt.Fprintf(stderr, "cagey exec: unknown flag %q\n", a)
+			return failCode()
 		default:
+			if shellCmdProvided {
+				fmt.Fprintf(stderr, "cagey exec: unexpected positional argument %q with -c\n", a)
+				return failCode()
+			}
 			argv = args[i:]
 			i = len(args)
 		}
 	}
 
-	return execbox.Run(context.Background(), execbox.Options{
-		NoAutoStart:   noAutoStart,
-		Harness:       harnessName,
-		SessionID:     sessionID,
-		ToolCallID:    toolCallID,
-		WorkspacePath: workspacePath,
-		Cwd:           cwd,
-		ShellCommand:  shellCmd,
-		Argv:          argv,
-	})
+	if shellCmdProvided && len(argv) > 0 {
+		fmt.Fprintln(stderr, "cagey exec: cannot combine -c <cmd> with positional arguments")
+		return failCode()
+	}
+
+	opts := baseOpts
+	opts.NoAutoStart = noAutoStart
+	if execTokenProvided {
+		opts.ExecToken = execToken
+		opts.ExecTokenProvided = true
+	}
+	if harnessName != "" {
+		opts.Harness = harnessName
+	}
+	if sessionID != "" {
+		opts.SessionID = sessionID
+	}
+	if toolCallID != "" {
+		opts.ToolCallID = toolCallID
+	}
+	if workspacePath != "" {
+		opts.WorkspacePath = workspacePath
+	}
+	if cwd != "" {
+		opts.Cwd = cwd
+	}
+	if shellCmdProvided {
+		opts.ShellCommand = shellCmd
+		opts.ShellCommandProvided = true
+	}
+	if len(argv) > 0 {
+		opts.Argv = argv
+	}
+	return execbox.Run(ctx, opts)
 }
 
 func cmdDaemon(args []string) error {

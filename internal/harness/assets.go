@@ -58,7 +58,7 @@ func RenderAgyHooksJSON(cageyBin string) []byte {
 						map[string]any{
 							"type":    "command",
 							"command": cmd,
-							"timeout": 60,
+							"timeout": 240,
 						},
 					},
 				},

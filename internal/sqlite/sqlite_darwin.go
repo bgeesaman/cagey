@@ -166,7 +166,7 @@ func (c *sqliteConn) Begin() (driver.Tx, error) {
 }
 
 func (c *sqliteConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
-	cmd := "BEGIN"
+	cmd := "BEGIN IMMEDIATE"
 	if opts.ReadOnly {
 		cmd = "BEGIN DEFERRED"
 	}
