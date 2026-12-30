@@ -66,7 +66,7 @@ When the agent needs something outside that baseline (fetching packages, mountin
 
 ![Approval prompt in cagey-ui](/images/ui/approval-prompt.png)
 
-From the prompt, you can narrow or adjust the host, HTTP methods, path prefix, and scope (this project, this session only, or a one-off request) before clicking **Save Rule** or **Deny**. If you prefer approving from a terminal window rather than clicking the popup, you can also run `cagey pending`, `cagey approve <request-id>`, or `cagey deny <request-id>`.
+From the prompt, you can narrow or adjust the host, HTTP methods, and path prefix before clicking **Save to Project**, **Allow Session** (temporary for just that conversation), or **Deny** — or open **Custom Rule…** for full rule options. If you prefer approving from a terminal window rather than clicking the popup, you can also run `cagey pending`, `cagey approve <request-id>`, or `cagey deny <request-id>`.
 
 To review or revoke permissions a project has accumulated at any time:
 

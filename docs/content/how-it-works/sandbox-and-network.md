@@ -75,7 +75,7 @@ Each project profile tracks six kinds of grants:
 5. **Credential and SSH bindings** (`gcloud`, `aws`, `gh`, `dotenv`, `command`, `ssh`)
 6. **Host commands** (specific binary + argument prefixes allowed to run once or for that workspace when a tool genuinely cannot run inside `sandbox-exec`)
 
-You can view and revoke individual grants from the **Project Trust** tab in `cagey-ui` or via `cagey trust`:
+You can view and revoke individual grants from the **Project Trust** tab in `cagey-ui` or via `cagey trust` (temporary **Allow Session** network rules also appear here while active, scoped strictly to that single conversation, and clicking any grant shows its originating tool call and recent matched requests):
 
 ![Project permissions view in cagey-ui](/images/ui/project-permissions.png)
 
