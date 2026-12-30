@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/bgeesaman/cagey/internal/approval"
+	"github.com/bgeesaman/cagey/internal/harness"
 	"github.com/bgeesaman/cagey/internal/paths"
 	"github.com/bgeesaman/cagey/internal/store"
 	"github.com/bgeesaman/cagey/internal/trust"
@@ -170,9 +171,11 @@ type HookPreEvent struct {
 }
 
 type HookPostEvent struct {
-	ToolCallID string `json:"toolCallId"`
-	EndedAt    string `json:"endedAt"`
-	ErrorText  string `json:"errorText,omitempty"`
+	ToolCallID   string `json:"toolCallId"`
+	SessionKey   string `json:"sessionKey,omitempty"`
+	SessionTitle string `json:"sessionTitle,omitempty"`
+	EndedAt      string `json:"endedAt"`
+	ErrorText    string `json:"errorText,omitempty"`
 }
 
 // GenericPromptPayload requests a synchronous UI/CLI prompt from `cagey hook` or `cagey mcp`.
@@ -227,6 +230,10 @@ type HardwareTapEvent struct {
 type DaemonController interface {
 	ActiveListeners() []string
 	BypassDefaultMinutes() int
+	HarnessCoverage() []harness.HarnessCoverage
+	ProtectHarness(harnessName string) error
+	SetHarnessIgnored(harnessName string, ignored bool) error
+	ReloadConfigIgnoredHarnesses()
 	TrustEngine() *trust.Engine
 	ApprovalManager() *approval.Manager
 	Store() *store.Store
@@ -242,6 +249,8 @@ type DaemonController interface {
 type AdminRequest struct {
 	Type              string                     `json:"type"`
 	Mode              string                     `json:"mode,omitempty"`
+	Harness           string                     `json:"harness,omitempty"`
+	Ignored           bool                       `json:"ignored,omitempty"`
 	RequestID         string                     `json:"requestId,omitempty"`
 	WorkspacePath     string                     `json:"workspacePath,omitempty"`
 	SessionID         string                     `json:"sessionId,omitempty"`
@@ -282,6 +291,7 @@ type StatusSnapshot struct {
 	DefaultProjectMode    trust.ProjectMode          `json:"defaultProjectMode"`
 	BypassDefaultMinutes  int                        `json:"bypassDefaultMinutes"`
 	ActiveListeners       []string                   `json:"activeListeners"`
+	Harnesses             []harness.HarnessCoverage  `json:"harnesses,omitempty"`
 	PersistentRuleCount   int                        `json:"persistentRuleCount"`
 	EphemeralRuleCount    int                        `json:"ephemeralRuleCount"`
 	ProjectCount          int                        `json:"projectCount"`
@@ -294,6 +304,8 @@ type UIMessage struct {
 	Type            string                   `json:"type"`
 	Mode            string                   `json:"mode,omitempty"`
 	BypassMinutes   int                      `json:"bypassMinutes,omitempty"`
+	Harness         string                   `json:"harness,omitempty"`
+	Ignored         bool                     `json:"ignored,omitempty"`
 	RequestID       string                   `json:"requestId,omitempty"`
 	Action          string                   `json:"action,omitempty"`
 	Rule            *trust.Rule              `json:"rule,omitempty"`
@@ -514,6 +526,10 @@ func (s *Server) buildStatusSnapshot() StatusSnapshot {
 	propCnt := s.ctrl.Store().CountPendingProposals(ctx)
 	blockedCnt := s.ctrl.Store().CountRecentBlocked(ctx, time.Now().Add(-1*time.Hour))
 
+	harnesses := s.ctrl.HarnessCoverage()
+	if harnesses == nil {
+		harnesses = []harness.HarnessCoverage{}
+	}
 	return StatusSnapshot{
 		Running:               true,
 		PID:                   os.Getpid(),
@@ -522,6 +538,7 @@ func (s *Server) buildStatusSnapshot() StatusSnapshot {
 		DefaultProjectMode:    defProj,
 		BypassDefaultMinutes:  s.ctrl.BypassDefaultMinutes(),
 		ActiveListeners:       s.ctrl.ActiveListeners(),
+		Harnesses:             harnesses,
 		PersistentRuleCount:   len(pers),
 		EphemeralRuleCount:    len(eph),
 		ProjectCount:          len(projs),
@@ -559,6 +576,7 @@ func (s *Server) buildUIStateSnapshot() map[string]any {
 		"defaultProjectMode":    st.DefaultProjectMode,
 		"bypassDefaultMinutes":  st.BypassDefaultMinutes,
 		"activeListeners":       st.ActiveListeners,
+		"harnesses":             st.Harnesses,
 		"pendingApproval":       active,
 		"pendingProposalCount":  st.PendingProposalCount,
 		"recentBlockedCount":    st.RecentBlockedCount,
@@ -791,6 +809,7 @@ func (s *Server) dispatchAdmin(req AdminRequest) AdminResponse {
 		if err != nil {
 			return AdminResponse{OK: false, Err: err.Error()}
 		}
+		s.ctrl.TrustEngine().SetGrantProvenance(req.WorkspacePath, g.ID, req.Mount.SourceToolCallID, req.Mount.SourceSessionKey)
 		return AdminResponse{OK: true, Data: g}
 
 	case "grant_project_localhost":
@@ -801,6 +820,7 @@ func (s *Server) dispatchAdmin(req AdminRequest) AdminResponse {
 		if err != nil {
 			return AdminResponse{OK: false, Err: err.Error()}
 		}
+		s.ctrl.TrustEngine().SetGrantProvenance(req.WorkspacePath, g.ID, req.Localhost.SourceToolCallID, req.Localhost.SourceSessionKey)
 		return AdminResponse{OK: true, Data: g}
 
 	case "grant_project_dotenv":
@@ -811,6 +831,7 @@ func (s *Server) dispatchAdmin(req AdminRequest) AdminResponse {
 		if err != nil {
 			return AdminResponse{OK: false, Err: err.Error()}
 		}
+		s.ctrl.TrustEngine().SetGrantProvenance(req.WorkspacePath, g.ID, req.DotenvGrant.SourceToolCallID, req.DotenvGrant.SourceSessionKey)
 		return AdminResponse{OK: true, Data: g}
 
 	case "grant_project_mcp":
@@ -821,6 +842,7 @@ func (s *Server) dispatchAdmin(req AdminRequest) AdminResponse {
 		if err != nil {
 			return AdminResponse{OK: false, Err: err.Error()}
 		}
+		s.ctrl.TrustEngine().SetGrantProvenance(req.WorkspacePath, g.ID, req.MCPGrant.SourceToolCallID, req.MCPGrant.SourceSessionKey)
 		return AdminResponse{OK: true, Data: g}
 
 	case "grant_project_ssh":
@@ -831,6 +853,7 @@ func (s *Server) dispatchAdmin(req AdminRequest) AdminResponse {
 		if err != nil {
 			return AdminResponse{OK: false, Err: err.Error()}
 		}
+		s.ctrl.TrustEngine().SetGrantProvenance(req.WorkspacePath, g.ID, req.SSHGrant.SourceToolCallID, req.SSHGrant.SourceSessionKey)
 		return AdminResponse{OK: true, Data: g}
 
 	case "grant_project_cred":
@@ -861,6 +884,7 @@ func (s *Server) dispatchAdmin(req AdminRequest) AdminResponse {
 		if err != nil {
 			return AdminResponse{OK: false, Err: err.Error()}
 		}
+		s.ctrl.TrustEngine().SetGrantProvenance(req.WorkspacePath, g.ID, req.MCPGrant.SourceToolCallID, req.MCPGrant.SourceSessionKey)
 		return AdminResponse{OK: true, Data: g}
 
 	case "grant_ephemeral_mount":
@@ -871,6 +895,7 @@ func (s *Server) dispatchAdmin(req AdminRequest) AdminResponse {
 		if err != nil {
 			return AdminResponse{OK: false, Err: err.Error()}
 		}
+		s.ctrl.TrustEngine().SetGrantProvenance(req.WorkspacePath, g.ID, req.Mount.SourceToolCallID, req.Mount.SourceSessionKey)
 		return AdminResponse{OK: true, Data: g}
 
 	case "grant_ephemeral_localhost":
@@ -881,6 +906,7 @@ func (s *Server) dispatchAdmin(req AdminRequest) AdminResponse {
 		if err != nil {
 			return AdminResponse{OK: false, Err: err.Error()}
 		}
+		s.ctrl.TrustEngine().SetGrantProvenance(req.WorkspacePath, g.ID, req.Localhost.SourceToolCallID, req.Localhost.SourceSessionKey)
 		return AdminResponse{OK: true, Data: g}
 
 	case "set_host_cmd_lifetime":
@@ -1012,6 +1038,25 @@ func (s *Server) dispatchAdmin(req AdminRequest) AdminResponse {
 		s.ctrl.TriggerConversationSync(ctx, req.Force)
 		return AdminResponse{OK: true}
 
+	case "protect_harness":
+		if err := s.ctrl.ProtectHarness(req.Harness); err != nil {
+			return AdminResponse{OK: false, Err: err.Error()}
+		}
+		s.BroadcastStateSnapshot()
+		return AdminResponse{OK: true, Data: map[string]any{"harness": req.Harness, "protected": true}}
+
+	case "ignore_harness":
+		if err := s.ctrl.SetHarnessIgnored(req.Harness, req.Ignored); err != nil {
+			return AdminResponse{OK: false, Err: err.Error()}
+		}
+		s.BroadcastStateSnapshot()
+		return AdminResponse{OK: true, Data: map[string]any{"harness": req.Harness, "ignored": req.Ignored}}
+
+	case "refresh_coverage":
+		s.ctrl.ReloadConfigIgnoredHarnesses()
+		s.BroadcastStateSnapshot()
+		return AdminResponse{OK: true}
+
 	default:
 		return AdminResponse{OK: false, Err: fmt.Sprintf("unknown admin command %q", req.Type)}
 	}
@@ -1052,6 +1097,11 @@ func (s *Server) handleUIConn(conn net.Conn) {
 	if err := client.send(s.buildUIStateSnapshot()); err != nil {
 		return
 	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		s.ctrl.TriggerConversationSync(ctx, false)
+	}()
 	if active := s.ctrl.ApprovalManager().ActivePending(); active != nil {
 		_ = client.send(map[string]any{
 			"type":            "approval_requested",
@@ -1222,6 +1272,20 @@ func (s *Server) dispatchUICommand(client *uiConn, cmd UIMessage) {
 		}
 		if target != "" {
 			_, _ = s.ctrl.Store().SetSessionCustomLabel(ctx, target, cmd.CustomLabel)
+		}
+		s.BroadcastStateSnapshot()
+
+	case "protect_harness":
+		if err := s.ctrl.ProtectHarness(cmd.Harness); err != nil {
+			_ = client.send(map[string]any{"type": "error", "error": err.Error()})
+			return
+		}
+		s.BroadcastStateSnapshot()
+
+	case "ignore_harness":
+		if err := s.ctrl.SetHarnessIgnored(cmd.Harness, cmd.Ignored); err != nil {
+			_ = client.send(map[string]any{"type": "error", "error": err.Error()})
+			return
 		}
 		s.BroadcastStateSnapshot()
 

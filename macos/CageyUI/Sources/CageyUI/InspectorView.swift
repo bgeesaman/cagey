@@ -42,6 +42,7 @@ public struct InspectorView: View {
     @State private var searchQuery: String = ""
     @State private var methodFilter: String = "ALL"
     @State private var selectedTimelineID: String?
+    @State private var pendingJumpTimelineID: String?
     @State private var reqDetailSection: RequestInspectorSection = .summary
     @State private var toolDetailSection: ToolInspectorSection = .summary
 
@@ -202,7 +203,14 @@ public struct InspectorView: View {
                     TrustView(
                         state: state,
                         sessionWorkspacePath: activeSessionWorkspacePath,
-                        searchQuery: searchQuery
+                        searchQuery: searchQuery,
+                        onJumpToTimeline: { targetTimelineID, targetSessionKey, targetMode in
+                            jumpFromTrustToTimeline(
+                                timelineID: targetTimelineID,
+                                sessionKey: targetSessionKey,
+                                preferredMode: targetMode
+                            )
+                        }
                     )
                 } else {
                     HStack(spacing: 0) {
@@ -453,8 +461,54 @@ public struct InspectorView: View {
         )
     }
 
+    private func jumpFromTrustToTimeline(
+        timelineID: String,
+        sessionKey: String?,
+        preferredMode: StreamMode = .fullTimeline
+    ) {
+        state.focusedTrustGrantID = nil
+        if methodFilter != "ALL" {
+            methodFilter = "ALL"
+        }
+        if !searchQuery.isEmpty {
+            searchQuery = ""
+        }
+        let cleanSK = sessionKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        switch sidebarSelection {
+        case .blockedOnly, .proposals:
+            sidebarSelection = cleanSK.isEmpty ? .allActivity : .session(cleanSK)
+        case .session(let curSK):
+            if !cleanSK.isEmpty && curSK != cleanSK {
+                sidebarSelection = .session(cleanSK)
+            } else if cleanSK.isEmpty {
+                sidebarSelection = .allActivity
+            }
+        case .allActivity:
+            break
+        }
+        pendingJumpTimelineID = timelineID
+        selectedTimelineID = timelineID
+        streamMode = preferredMode
+        reloadFiltered()
+    }
+
+    private func navigateToGrantInProjectTrust(rq: RequestRow, grantId: String, targetWS: String) {
+        state.focusedTrustWorkspacePath = targetWS
+        state.focusedTrustGrantID = grantId
+        streamMode = .projectTrust
+    }
+
     private func reconcileSelection() {
         let rows = displayedRows
+        if let pending = pendingJumpTimelineID {
+            if rows.contains(where: { $0.id == pending }) {
+                selectedTimelineID = pending
+                pendingJumpTimelineID = nil
+                return
+            }
+            // Wait for in-flight async SQLite refresh before clobbering pending target ID.
+            return
+        }
         if rows.isEmpty {
             selectedTimelineID = nil
             return
@@ -784,10 +838,71 @@ public struct InspectorView: View {
         }
     }
 
+    @ViewBuilder
+    private var unprotectedHarnessesBannerView: some View {
+        if let first = state.unprotectedHarnesses.first {
+            let extraCount = state.unprotectedHarnesses.count - 1
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(AGTheme.yellow)
+
+                Text("UNPROTECTED AGENT")
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .foregroundStyle(AGTheme.yellow)
+                    .padding(.horizontal, 5.5)
+                    .padding(.vertical, 2)
+                    .background(RoundedRectangle(cornerRadius: 4).fill(AGTheme.yellow.opacity(0.16)))
+
+                Text(
+                    extraCount > 0
+                        ? "\(first.harness) (+\(extraCount) more) is installed on this Mac without cagey hooks."
+                        : "\(first.harness) is installed on this Mac without cagey hooks."
+                )
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(AGTheme.textPrimary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+
+                Spacer()
+
+                Button {
+                    state.setHarnessIgnored(first.harness, ignored: true)
+                } label: {
+                    Text("Ignore")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(AGTheme.textMuted)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    state.protectHarness(first.harness)
+                } label: {
+                    Text("Protect \(first.harness)")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(AGTheme.canvasBg)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 3.5)
+                        .background(RoundedRectangle(cornerRadius: 5).fill(AGTheme.yellow))
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6.5)
+            .background(AGTheme.yellow.opacity(0.09))
+            .overlay(alignment: .bottom) {
+                Rectangle().fill(AGTheme.yellow.opacity(0.28)).frame(height: 1)
+            }
+        }
+    }
+
     private var eventTablePane: some View {
         let rows = displayedRows
         return VStack(spacing: 0) {
             sessionProjectHeaderBar
+            unprotectedHarnessesBannerView
             exfiltrationBannerView
 
             if rows.isEmpty {
@@ -808,14 +923,31 @@ public struct InspectorView: View {
                 .background(AGTheme.canvasBg)
             } else {
                 // Pinned header inside ScrollView guarantees Status never overlaps the macOS vertical scrollbar.
-                ScrollView {
-                    LazyVStack(spacing: 0, pinnedViews: [.sectionHeaders]) {
-                        Section {
-                            ForEach(Array(rows.enumerated()), id: \.element.id) { idx, item in
-                                tabularTimelineRow(item, striped: idx % 2 == 1)
+                ScrollViewReader { scrollProxy in
+                    ScrollView {
+                        LazyVStack(spacing: 0, pinnedViews: [.sectionHeaders]) {
+                            Section {
+                                ForEach(Array(rows.enumerated()), id: \.element.id) { idx, item in
+                                    tabularTimelineRow(item, striped: idx % 2 == 1)
+                                        .id(item.id)
+                                }
+                            } header: {
+                                tableColumnHeader
                             }
-                        } header: {
-                            tableColumnHeader
+                        }
+                    }
+                    .onAppear {
+                        if let sel = selectedTimelineID {
+                            DispatchQueue.main.async {
+                                scrollProxy.scrollTo(sel, anchor: .center)
+                            }
+                        }
+                    }
+                    .onChange(of: selectedTimelineID) { _, newSel in
+                        if let sel = newSel {
+                            withAnimation(.easeInOut(duration: 0.16)) {
+                                scrollProxy.scrollTo(sel, anchor: .center)
+                            }
                         }
                     }
                 }
@@ -1392,6 +1524,31 @@ public struct InspectorView: View {
         return "[\(methodsText)]  \(hostPart)\(portPart)\(pathPart)"
     }
 
+    private func trustWorkspaceForRule(_ rq: RequestRow, matched: ActiveRuleRow?) -> String? {
+        if let ruleWS = matched?.rule.scope.workspace {
+            let cleanRuleWS = AppState.cleanWorkspacePath(ruleWS)
+            if !cleanRuleWS.isEmpty {
+                return cleanRuleWS
+            }
+        }
+        if let sk = matched?.rule.scope.sessionKey, !sk.isEmpty,
+           let sess = state.sessions.first(where: { $0.sessionKey == sk }) {
+            let cleanSessWS = AppState.cleanWorkspacePath(sess.workspacePath)
+            if !cleanSessWS.isEmpty {
+                return cleanSessWS
+            }
+        }
+        let cleanReqWS = AppState.cleanWorkspacePath(rq.workspacePath ?? rq.cwd)
+        return cleanReqWS.isEmpty ? nil : cleanReqWS
+    }
+
+    private func canNavigateRuleToProjectTrust(_ row: ActiveRuleRow?, rq: RequestRow) -> Bool {
+        guard let row = row else { return false }
+        let st = row.rule.scope.type.lowercased()
+        guard st == "workspace" || st == "session" || st == "once" else { return false }
+        return trustWorkspaceForRule(rq, matched: row) != nil
+    }
+
     private func formatRuleScopeBadge(_ row: ActiveRuleRow) -> String {
         let st = row.rule.scope.type.lowercased()
         switch st {
@@ -1458,11 +1615,10 @@ public struct InspectorView: View {
 
                     Spacer()
 
-                    if row.rule.scope.type.lowercased() == "workspace" {
+                    if canNavigateRuleToProjectTrust(row, rq: rq),
+                       let targetWS = trustWorkspaceForRule(rq, matched: row) {
                         Button {
-                            state.focusedTrustWorkspacePath = row.rule.scope.workspace ?? rq.workspacePath
-                            state.focusedTrustGrantID = row.rule.id
-                            streamMode = .projectTrust
+                            navigateToGrantInProjectTrust(rq: rq, grantId: row.rule.id, targetWS: targetWS)
                         } label: {
                             HStack(spacing: 3) {
                                 Text("Project Trust")
@@ -1505,11 +1661,23 @@ public struct InspectorView: View {
                     Spacer()
                 }
                 if let rid = rq.matchedRuleId, !rid.isEmpty {
-                    Text("One-time ephemeral rule \(rid) was consumed by this request.")
-                        .font(.system(size: 11))
-                        .foregroundStyle(AGTheme.textMuted)
-                } else if rq.decisionSource.contains("permissive") {
-                    Text("Allowed during temporary 5-minute Permissive Audit mode (no persistent rule saved).")
+                    let isOnce = (rq.decisionSource == "prompt:allow_once" || rid.lowercased().hasPrefix("eph-once-"))
+                    let isSession = (rq.decisionSource.contains("session") || rid.lowercased().hasPrefix("eph-session-"))
+                    if isOnce {
+                        Text("One-time ephemeral rule \(rid) was consumed by this request.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(AGTheme.textMuted)
+                    } else if isSession {
+                        Text("Session-scoped rule \(rid) is no longer active (revoked or cleared on daemon restart).")
+                            .font(.system(size: 11))
+                            .foregroundStyle(AGTheme.textMuted)
+                    } else {
+                        Text("Rule \(rid) is no longer active (revoked).")
+                            .font(.system(size: 11))
+                            .foregroundStyle(AGTheme.textMuted)
+                    }
+                } else if rq.decisionSource.contains("bypass") || rq.decisionSource.contains("permissive") {
+                    Text("Allowed while temporary Bypass mode was active (no persistent rule saved).")
                         .font(.system(size: 11))
                         .foregroundStyle(AGTheme.textMuted)
                 }
@@ -1828,7 +1996,9 @@ public struct InspectorView: View {
             action: "allow",
             scope: scopePayload,
             match: matchPayload,
-            rationale: "Allowed from Cagey Inspector"
+            rationale: "Allowed from Cagey Inspector",
+            sourceToolCallId: rq.toolCallId,
+            sourceSessionKey: rq.sessionKey
         )
         state.addRule(payload, workspacePath: reqWS.isEmpty ? nil : reqWS, sessionKey: rq.sessionKey)
         inspectorExpandBuilderWhenAllowed = false
@@ -1858,18 +2028,26 @@ public struct InspectorView: View {
                         .foregroundStyle(AGTheme.textMuted)
                         .frame(width: 88, alignment: .trailing)
 
-                    Button {
-                        streamMode = .projectTrust
-                    } label: {
-                        HStack(spacing: 4) {
-                            Text(ruleId)
-                                .font(.system(size: 11, design: .monospaced))
-                            Image(systemName: "arrow.up.right")
-                                .font(.system(size: 9))
+                    if canNavigateRuleToProjectTrust(matchedRule, rq: rq),
+                       let targetWS = trustWorkspaceForRule(rq, matched: matchedRule) {
+                        Button {
+                            navigateToGrantInProjectTrust(rq: rq, grantId: ruleId, targetWS: targetWS)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(ruleId)
+                                    .font(.system(size: 11, design: .monospaced))
+                                Image(systemName: "arrow.up.right")
+                                    .font(.system(size: 9))
+                            }
+                            .foregroundStyle(AGTheme.blue)
                         }
-                        .foregroundStyle(AGTheme.blue)
+                        .buttonStyle(.plain)
+                    } else {
+                        Text(ruleId)
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundStyle(AGTheme.textSecondary)
+                            .textSelection(.enabled)
                     }
-                    .buttonStyle(.plain)
                     Spacer()
                 }
                 .padding(.vertical, 4)

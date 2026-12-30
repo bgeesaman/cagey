@@ -1,14 +1,17 @@
 package harness
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/bgeesaman/cagey/internal/ca"
 	"github.com/bgeesaman/cagey/internal/paths"
+	"github.com/bgeesaman/cagey/internal/store"
 )
 
 func TestInitAndUninstallAllFiveHarnesses(t *testing.T) {
@@ -196,5 +199,269 @@ console.log("EXTENSION_OK");
 	}
 	if _, err := os.Stat(piExt); !os.IsNotExist(err) {
 		t.Fatalf("expected pi cagey.ts removed")
+	}
+}
+
+func TestCheckCoverageDetectsUnprotectedInstalledAndIgnoredHarnesses(t *testing.T) {
+	tmp := t.TempDir()
+	layout, err := paths.NewLayout(filepath.Join(tmp, "cagey-home"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ca.Ensure(layout); err != nil {
+		t.Fatal(err)
+	}
+
+	geminiDir := filepath.Join(tmp, "gemini")
+	claudeDir := filepath.Join(tmp, "claude")
+	codexDir := filepath.Join(tmp, "codex")
+	ompDir := filepath.Join(tmp, "omp")
+	piDir := filepath.Join(tmp, "pi")
+	binDir := filepath.Join(tmp, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate claude & agy configured via Init, omp freshly installed as a binary ONLY (no ~/.omp yet!),
+	// codex having ~/.codex without cagey hooks, and pi not installed at all.
+	if err := os.MkdirAll(codexDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fakeOmpBin := filepath.Join(binDir, "omp")
+	if err := os.WriteFile(fakeOmpBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := Init(InitOptions{
+		Layout:       layout,
+		Harnesses:    []string{"agy", "claude"},
+		CageyBinary:  "/opt/homebrew/bin/cagey",
+		SkipKeychain: true,
+		GeminiHome:   geminiDir,
+		ClaudeHome:   claudeDir,
+		CodexHome:    codexDir,
+		OmpHome:      ompDir,
+		PiHome:       piDir,
+	}); err != nil {
+		t.Fatalf("Init agy,claude: %v", err)
+	}
+
+	cov, err := CheckCoverage(CoverageOptions{
+		UserHomeOverride:       tmp,
+		SearchBinDirs:          []string{binDir},
+		DisableSystemBinLookup: true,
+		GeminiHome:             geminiDir,
+		ClaudeHome:             claudeDir,
+		CodexHome:              codexDir,
+		OmpHome:                ompDir,
+		PiHome:                 piDir,
+	})
+	if err != nil {
+		t.Fatalf("CheckCoverage: %v", err)
+	}
+	byName := make(map[string]HarnessCoverage, len(cov))
+	for _, c := range cov {
+		byName[c.Harness] = c
+	}
+
+	if !byName["agy"].Installed || !byName["agy"].Protected || byName["agy"].NeedsAttention() {
+		t.Fatalf("expected agy installed+protected, got %#v", byName["agy"])
+	}
+	if !byName["claude"].Installed || !byName["claude"].Protected || byName["claude"].NeedsAttention() {
+		t.Fatalf("expected claude installed+protected, got %#v", byName["claude"])
+	}
+	if !byName["omp"].Installed || byName["omp"].Protected || !byName["omp"].NeedsAttention() {
+		t.Fatalf("expected freshly installed omp binary to need attention, got %#v", byName["omp"])
+	}
+	if !byName["codex"].Installed || byName["codex"].Protected || !byName["codex"].NeedsAttention() {
+		t.Fatalf("expected unhooked codex dir to need attention, got %#v", byName["codex"])
+	}
+	if byName["pi"].Installed || byName["pi"].NeedsAttention() {
+		t.Fatalf("expected pi not installed, got %#v", byName["pi"])
+	}
+
+	// Ignoring codex suppresses NeedsAttention while keeping omp flagged; initializing omp clears omp!
+	if _, err := Init(InitOptions{
+		Layout:       layout,
+		Harnesses:    []string{"omp"},
+		CageyBinary:  "/opt/homebrew/bin/cagey",
+		SkipKeychain: true,
+		OmpHome:      ompDir,
+	}); err != nil {
+		t.Fatalf("Init omp: %v", err)
+	}
+	cov2, err := CheckCoverage(CoverageOptions{
+		IgnoredHarnesses:       []string{"codex"},
+		UserHomeOverride:       tmp,
+		SearchBinDirs:          []string{binDir},
+		DisableSystemBinLookup: true,
+		GeminiHome:             geminiDir,
+		ClaudeHome:             claudeDir,
+		CodexHome:              codexDir,
+		OmpHome:                ompDir,
+		PiHome:                 piDir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range cov2 {
+		if c.NeedsAttention() {
+			t.Fatalf("expected zero harnesses needing attention after protecting omp and ignoring codex, got %#v", c)
+		}
+	}
+}
+
+func TestOmpAndPiSessionTitleSyncFromJSONL(t *testing.T) {
+	tmp := t.TempDir()
+	layout, err := paths.NewLayout(filepath.Join(tmp, "cagey-home"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := layout.EnsureDirs(); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(layout.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	wsRepo := filepath.Join(tmp, "my-repo")
+	if err := os.MkdirAll(wsRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	canonWS := paths.RealPathClean(wsRepo)
+
+	ompHome := filepath.Join(tmp, "omp")
+	piHome := filepath.Join(tmp, "pi")
+	ompSessDir := filepath.Join(ompHome, "agent", "sessions", "--encoded-repo--")
+	if err := os.MkdirAll(ompSessDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+
+	// Seed two existing omp sessions in traffic.db:
+	// 1. UUID-keyed session ("0195e4d2-1111-2222-3333-444455556666")
+	// 2. Fallback "default"-keyed session matching workspace cwd
+	convUUID := "0195e4d2-1111-2222-3333-444455556666"
+	if err := st.InsertToolCallPre(ctx, store.ToolCallRecord{
+		ToolCallID:     "tc-omp-1",
+		SessionKey:     "omp:conv:" + convUUID,
+		Harness:        "omp",
+		ConversationID: convUUID,
+		WorkspacePath:  canonWS,
+		ToolName:       "bash",
+		HookDecision:   "rewrite",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.InsertToolCallPre(ctx, store.ToolCallRecord{
+		ToolCallID:     "tc-omp-def",
+		SessionKey:     "omp:conv:default",
+		Harness:        "omp",
+		ConversationID: "default",
+		WorkspacePath:  canonWS,
+		ToolName:       "bash",
+		HookDecision:   "rewrite",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	jsonlPath := filepath.Join(ompSessDir, "2026-12-29T20-30-00_"+convUUID+".jsonl")
+	initialJSONL := strings.Join([]string{
+		`{"type":"session","version":3,"id":"` + convUUID + `","cwd":` + `"` + canonWS + `"}`,
+		`{"type":"model_change","modelId":"claude-sonnet-4-5"}`,
+		`{"type":"message","message":{"role":"user","content":[{"type":"text","text":"Refactor the billing webhook retry queue"}]}}`,
+		`{"type":"session_info","id":"n1","name":"Billing Webhook Queue"}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(jsonlPath, []byte(initialJSONL), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	syncer := NewConversationSyncer(st)
+	defer syncer.Close()
+	syncer.SetHarnessHomesForTest("", "", ompHome, piHome)
+	syncer.ForceSyncNow(ctx)
+
+	if got := st.GetSessionDisplayName(ctx, "omp:conv:"+convUUID, convUUID); got != "Billing Webhook Queue" {
+		t.Fatalf("expected UUID session display name 'Billing Webhook Queue', got %q", got)
+	}
+	if gotDef := st.GetSessionDisplayName(ctx, "omp:conv:default", "default"); gotDef != "Billing Webhook Queue" {
+		t.Fatalf("expected default-keyed workspace session display name 'Billing Webhook Queue', got %q", gotDef)
+	}
+
+	// Simulate mid-session `/rename` appending a newer session_info entry
+	time.Sleep(10 * time.Millisecond)
+	renamedJSONL := initialJSONL + `{"type":"session_info","id":"n2","name":"Renamed OMP Session"}` + "\n"
+	if err := os.WriteFile(jsonlPath, []byte(renamedJSONL), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	syncer.ForceSyncNow(ctx)
+
+	if got := st.GetSessionDisplayName(ctx, "omp:conv:"+convUUID, convUUID); got != "Renamed OMP Session" {
+		t.Fatalf("expected live /rename update to 'Renamed OMP Session', got %q", got)
+	}
+
+	// Verify Claude Code (`~/.claude/projects/<dir>/<uuid>.jsonl` `custom-title` / `/rename`)
+	// and Codex (`~/.codex/session_index.jsonl` `thread_name`) session title syncing!
+	claudeHome := filepath.Join(tmp, "claude")
+	codexHome := filepath.Join(tmp, "codex")
+	claudeProjDir := filepath.Join(claudeHome, "projects", "-tmp-my-repo")
+	if err := os.MkdirAll(claudeProjDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(codexHome, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	claudeUUID := "b5451461-aaaa-bbbb-cccc-ddddeeeeffff"
+	codexUUID := "019eb9cc-8c38-7751-ba00-9b1534f9bb8c"
+	if err := st.InsertToolCallPre(ctx, store.ToolCallRecord{
+		ToolCallID:     "tc-cl-1",
+		SessionKey:     "claude:conv:" + claudeUUID,
+		Harness:        "claude",
+		ConversationID: claudeUUID,
+		WorkspacePath:  canonWS,
+		ToolName:       "Bash",
+		HookDecision:   "rewrite",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.InsertToolCallPre(ctx, store.ToolCallRecord{
+		ToolCallID:     "tc-cx-1",
+		SessionKey:     "codex:conv:" + codexUUID,
+		Harness:        "codex",
+		ConversationID: codexUUID,
+		WorkspacePath:  canonWS,
+		ToolName:       "Bash",
+		HookDecision:   "rewrite",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	claudeJSONL := strings.Join([]string{
+		`{"type":"user","message":{"role":"user","content":"Show directory tree"}}`,
+		`{"type":"assistant","message":{"model":"claude-opus-4-6","role":"assistant","content":[]}}`,
+		`{"type":"user","message":{"role":"user","content":"<command-name>/rename</command-name>"}}`,
+		`{"type":"custom-title","customTitle":"foobar","sessionId":"` + claudeUUID + `"}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(claudeProjDir, claudeUUID+".jsonl"), []byte(claudeJSONL), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	codexIndex := `{"id":"` + codexUUID + `","thread_name":"Codex Migration Plan","updated_at":"2026-12-29T20:45:00Z"}` + "\n"
+	if err := os.WriteFile(filepath.Join(codexHome, "session_index.jsonl"), []byte(codexIndex), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	syncer.SetHarnessHomesForTest(claudeHome, codexHome, ompHome, piHome)
+	syncer.ForceSyncNow(ctx)
+
+	if gotCl := st.GetSessionDisplayName(ctx, "claude:conv:"+claudeUUID, claudeUUID); gotCl != "foobar" {
+		t.Fatalf("expected Claude /rename display name 'foobar', got %q", gotCl)
+	}
+	if gotCx := st.GetSessionDisplayName(ctx, "codex:conv:"+codexUUID, codexUUID); gotCx != "Codex Migration Plan" {
+		t.Fatalf("expected Codex thread_name 'Codex Migration Plan', got %q", gotCx)
 	}
 }

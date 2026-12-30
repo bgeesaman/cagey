@@ -700,6 +700,7 @@ func (s *Server) handleHTTPRequest(
 			SessionKey:         attr.SessionKey,
 			SessionDisplayName: dispName,
 			ConversationID:     attr.ConversationID,
+			ToolCallID:         attr.ToolCallID,
 			WorkspacePath:      attr.WorkspacePath,
 			PID:                pid,
 			Binary:             bin,

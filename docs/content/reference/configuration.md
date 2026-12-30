@@ -43,6 +43,7 @@ Created automatically at `~/.config/cagey/private/config.yaml` on first run:
 port: 11111
 address: "127.0.0.1:11111"
 default_project_mode: "steady"       # steady | learning | lockdown
+ignored_harnesses: []                # Suppress unprotected-agent warnings (e.g. ["codex"])
 
 bypass:
   default_minutes: 5                 # Default GUI bypass duration (1..120 minutes)

@@ -21,6 +21,7 @@ import (
 	"github.com/bgeesaman/cagey/internal/ipc"
 	"github.com/bgeesaman/cagey/internal/mcpserver"
 	"github.com/bgeesaman/cagey/internal/paths"
+	"github.com/bgeesaman/cagey/internal/store"
 	"github.com/bgeesaman/cagey/internal/trust"
 )
 
@@ -95,6 +96,24 @@ func cmdInit(args []string) error {
 		return err
 	}
 
+	// Clear any newly configured harnesses from ignored_harnesses in config.yaml
+	if len(cfg.IgnoredHarnesses) > 0 && len(rep.ConfiguredHarnesses) > 0 {
+		cfgSet := make(map[string]bool, len(rep.ConfiguredHarnesses))
+		for _, h := range rep.ConfiguredHarnesses {
+			cfgSet[strings.ToLower(strings.TrimSpace(h))] = true
+		}
+		var kept []string
+		for _, ih := range cfg.IgnoredHarnesses {
+			if !cfgSet[strings.ToLower(strings.TrimSpace(ih))] {
+				kept = append(kept, ih)
+			}
+		}
+		if len(kept) != len(cfg.IgnoredHarnesses) {
+			cfg.IgnoredHarnesses = kept
+			_ = paths.SaveConfig(layout.ConfigPath, cfg)
+		}
+	}
+
 	daemonStarted := false
 	if !skipKC && !*noDaemon {
 		if err := ensureBackgroundDaemon(layout, *binPath); err != nil {
@@ -102,6 +121,10 @@ func cmdInit(args []string) error {
 		}
 		daemonStarted = true
 	}
+	// Notify any already-running daemon to broadcast updated coverage immediately
+	pingCtx, pingCancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	_, _ = ipc.CallAdmin(pingCtx, layout.AdminSockPath, ipc.AdminRequest{Type: "refresh_coverage"})
+	pingCancel()
 
 	if *asJSON {
 		return writeJSON(map[string]any{
@@ -239,6 +262,7 @@ func cmdMCPCommit(args []string) error {
 	fs := flag.NewFlagSet("mcp-commit", flag.ContinueOnError)
 	harnessName := fs.String("harness", "pi", "omp | pi")
 	sessionID := fs.String("session", "default", "session ID")
+	toolCallID := fs.String("tool-call-id", "", "originating tool call ID")
 	workspace := fs.String("workspace", "", "workspace root")
 	toolName := fs.String("tool", "", "request_* tool name")
 	allowMCP := fs.String("allow-mcp", "", "persist 3rd-party server:tool MCP grant")
@@ -300,16 +324,66 @@ func cmdMCPCommit(args []string) error {
 		return writeJSON(map[string]any{"ok": true, "summary": summary})
 	}
 
+	tcID := strings.TrimSpace(*toolCallID)
+	if tcID == "" {
+		tcID = fmt.Sprintf("mcptc-%d", time.Now().UTC().UnixNano())
+	}
+	sessClean := strings.TrimSpace(*sessionID)
+	if sessClean == "" {
+		sessClean = "default"
+	}
+	sessKey := fmt.Sprintf("%s:conv:%s", strings.TrimSpace(*harnessName), sessClean)
+	summary, _ := hook.PreScreenRequestTool(*toolName, toolArgs, ws, "", layout)
+	argsBytes, _ := json.Marshal(toolArgs)
+	preCtx, preCancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	_, _ = ipc.CallAdmin(preCtx, layout.AdminSockPath, ipc.AdminRequest{
+		Type: "hook_pre_tool",
+		HookPre: &ipc.HookPreEvent{
+			Record: store.ToolCallRecord{
+				ToolCallID:     tcID,
+				SessionKey:     sessKey,
+				Harness:        strings.TrimSpace(*harnessName),
+				ConversationID: sessClean,
+				WorkspacePath:  ws,
+				Cwd:            ws,
+				ToolName:       strings.TrimSpace(*toolName),
+				TargetSummary:  summary,
+				ArgsJSON:       string(argsBytes),
+				HookDecision:   "allow",
+				Status:         "running",
+			},
+		},
+	})
+	preCancel()
+
 	srv, err := mcpserver.New(mcpserver.Options{
 		Layout:        layout,
 		Harness:       *harnessName,
 		WorkspacePath: ws,
 		SessionID:     *sessionID,
+		ToolCallID:    tcID,
 	})
 	if err != nil {
 		return err
 	}
 	res, isErr, rpcErr := srv.CallCodingRequestTool(context.Background(), *toolName, toolArgs, *tuiConfirmed)
+	errTxt := ""
+	if rpcErr != nil {
+		errTxt = rpcErr.Message
+	} else if isErr {
+		errTxt = "request tool rejected or denied"
+	}
+	postCtx, postCancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	_, _ = ipc.CallAdmin(postCtx, layout.AdminSockPath, ipc.AdminRequest{
+		Type: "hook_post_tool",
+		HookPost: &ipc.HookPostEvent{
+			ToolCallID: tcID,
+			SessionKey: sessKey,
+			EndedAt:    time.Now().UTC().Format(time.RFC3339Nano),
+			ErrorText:  errTxt,
+		},
+	})
+	postCancel()
 	if rpcErr != nil {
 		_ = writeJSON(map[string]any{"error": rpcErr.Message})
 		return errors.New(rpcErr.Message)

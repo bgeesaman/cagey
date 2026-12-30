@@ -15,6 +15,7 @@ import (
 	"github.com/bgeesaman/cagey/internal/hook"
 	"github.com/bgeesaman/cagey/internal/ipc"
 	"github.com/bgeesaman/cagey/internal/paths"
+	"github.com/bgeesaman/cagey/internal/store"
 	"github.com/bgeesaman/cagey/internal/trust"
 )
 
@@ -180,16 +181,30 @@ func TestSplitMCPModesTwoStageTicketAndCodexUIApproval(t *testing.T) {
 	}
 	for i := 0; i < 3; i++ {
 		ev := d.TrustEngine().EvaluateL7(trust.EvalInput{
-			Harness:   "claude",
-			Workspace: ws,
-			Host:      "logging.googleapis.com",
-			Port:      443,
-			Method:    "GET",
-			Path:      "/v2/entries",
+			Harness:    "claude",
+			Workspace:  ws,
+			SessionKey: "claude:conv:cl-sess-1",
+			Host:       "logging.googleapis.com",
+			Port:       443,
+			Method:     "GET",
+			Path:       "/v2/entries",
 		})
 		if ev.Action != trust.ActionAllow {
 			t.Fatalf("multi-request #%d under Allow Session failed: %#v", i+1, ev)
 		}
+	}
+	// Another session in the SAME workspace MUST NOT inherit the per-session grant!
+	evOtherSess := d.TrustEngine().EvaluateL7(trust.EvalInput{
+		Harness:    "claude",
+		Workspace:  ws,
+		SessionKey: "claude:conv:cl-sess-2",
+		Host:       "logging.googleapis.com",
+		Port:       443,
+		Method:     "GET",
+		Path:       "/v2/entries",
+	})
+	if evOtherSess.Action == trust.ActionAllow {
+		t.Fatalf("per-session Allow Session grant leaked to a different session in the same workspace: %#v", evOtherSess)
 	}
 
 	// 2c. Operator 1-click preset widening in `cagey-ui`: agent asks for narrow literal URL
@@ -400,4 +415,113 @@ func runSingleJSONRPC(t *testing.T, srv *Server, line string) string {
 		t.Fatalf("Serve: %v", err)
 	}
 	return out.String()
+}
+
+func TestAllowSessionScopesStrictlyToSessionNotWorkspace(t *testing.T) {
+	shortDir, err := os.MkdirTemp("", "cgmcp-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(shortDir)
+
+	layout, err := paths.NewLayout(filepath.Join(shortDir, "h"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws := filepath.Join(shortDir, "code")
+	if err := os.MkdirAll(ws, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := paths.DefaultConfig()
+	d, err := daemon.New(daemon.Options{
+		Layout:         layout,
+		ConfigOverride: &cfg,
+		SuperviseUI:    false,
+	})
+	if err != nil {
+		t.Fatalf("daemon.New: %v", err)
+	}
+	defer d.Close()
+
+	ipcSrv := ipc.NewServer(layout.AdminSockPath, layout.UISockPath, d)
+	if err := ipcSrv.Start(); err != nil {
+		t.Fatalf("ipcSrv.Start: %v", err)
+	}
+	defer ipcSrv.Close()
+
+	// Seed session #1 in SQLite so we also verify fallback inference when SessionID is "default"/empty.
+	if err := d.Store().UpsertSession(context.Background(), store.SessionUpsert{
+		SessionKey:     "omp:conv:sess-omp-1",
+		Harness:        "omp",
+		ConversationID: "sess-omp-1",
+		WorkspacePath:  ws,
+	}); err != nil {
+		t.Fatalf("UpsertSession: %v", err)
+	}
+
+	ompSess1Srv, err := New(Options{
+		Layout:        layout,
+		Harness:       "omp",
+		WorkspacePath: ws,
+		SessionID:     "default", // exercises inferActiveSessionForWorkspace -> "sess-omp-1"
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	go func() {
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if pend := d.ApprovalManager().ActivePending(); pend != nil {
+				_ = d.ApprovalManager().Resolve(pend.RequestID, approval.Resolution{
+					Action: approval.ActionAllowOnce, // "Allow Session"
+				}, "ui")
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}()
+
+	resp := runSingleJSONRPC(t, ompSess1Srv, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"request_network_access","arguments":{"host":"example.com","methods":["GET"],"rationale":"curl example.com"}}}`)
+	if !strings.Contains(resp, `\"granted_session\"`) {
+		t.Fatalf("expected granted_session, got: %s", resp)
+	}
+
+	// Verify ephemeral rule carries BOTH Workspace and SessionKey="omp:conv:sess-omp-1".
+	_, ephRules := d.TrustEngine().ListRules()
+	if len(ephRules) != 1 {
+		t.Fatalf("expected 1 ephemeral rule, got %d", len(ephRules))
+	}
+	if ephRules[0].Scope.SessionKey != "omp:conv:sess-omp-1" || ephRules[0].Scope.Workspace != paths.RealPathClean(ws) {
+		t.Fatalf("unexpected ephemeral rule scope: %#v", ephRules[0].Scope)
+	}
+
+	// Session #1 in ~/code is ALLOWED.
+	dec1 := d.TrustEngine().EvaluateL7(trust.EvalInput{
+		Harness:    "omp",
+		Workspace:  ws,
+		SessionKey: "omp:conv:sess-omp-1",
+		Host:       "example.com",
+		Port:       80,
+		Method:     "GET",
+		Path:       "/",
+	})
+	if dec1.Action != trust.ActionAllow {
+		t.Fatalf("expected session #1 to be allowed, got %#v", dec1)
+	}
+
+	// Brand-new Session #2 in the SAME ~/code workspace is BLOCKED (must not leak!).
+	dec2 := d.TrustEngine().EvaluateL7(trust.EvalInput{
+		Harness:    "omp",
+		Workspace:  ws,
+		SessionKey: "omp:conv:sess-omp-2",
+		Host:       "example.com",
+		Port:       80,
+		Method:     "GET",
+		Path:       "/",
+	})
+	if dec2.Action != trust.ActionDeny {
+		t.Fatalf("expected session #2 in same ~/code workspace to be blocked, got %#v", dec2)
+	}
 }

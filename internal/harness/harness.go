@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -136,6 +137,280 @@ func Uninstall(opts UninstallOptions) ([]string, error) {
 		removed = append(removed, h)
 	}
 	return removed, nil
+}
+
+type CoverageOptions struct {
+	IgnoredHarnesses       []string
+	UserHomeOverride       string
+	SearchBinDirs          []string // optional explicit bin dirs (used in tests when DisableSystemBinLookup is true)
+	DisableSystemBinLookup bool
+	GeminiHome             string
+	ClaudeHome             string
+	CodexHome              string
+	OmpHome                string
+	PiHome                 string
+}
+
+type HarnessCoverage struct {
+	Harness    string `json:"harness"`
+	Installed  bool   `json:"installed"`
+	Protected  bool   `json:"protected"`
+	Ignored    bool   `json:"ignored,omitempty"`
+	BinaryPath string `json:"binaryPath,omitempty"`
+	ConfigDir  string `json:"configDir,omitempty"`
+	Detail     string `json:"detail,omitempty"`
+}
+
+func (c HarnessCoverage) NeedsAttention() bool {
+	return c.Installed && !c.Protected && !c.Ignored
+}
+
+// CheckCoverage inspects all 5 supported CLI harnesses on disk + PATH/user bin dirs and reports
+// which ones are installed and whether cagey's hooks/extensions are intact.
+func CheckCoverage(opts CoverageOptions) ([]HarnessCoverage, error) {
+	dirs, err := resolveAllHomes(opts.GeminiHome, opts.ClaudeHome, opts.CodexHome, opts.OmpHome, opts.PiHome)
+	if err != nil {
+		return nil, err
+	}
+	userHome := strings.TrimSpace(opts.UserHomeOverride)
+	if userHome == "" {
+		userHome, _ = os.UserHomeDir()
+	}
+	ignoredSet := make(map[string]bool, len(opts.IgnoredHarnesses))
+	for _, h := range opts.IgnoredHarnesses {
+		nh := strings.ToLower(strings.TrimSpace(h))
+		if nh != "" {
+			ignoredSet[nh] = true
+		}
+	}
+
+	out := make([]HarnessCoverage, 0, len(AllSupportedHarnesses))
+	for _, h := range AllSupportedHarnesses {
+		cov := HarnessCoverage{
+			Harness: h,
+			Ignored: ignoredSet[h],
+		}
+		binPath := locateHarnessBinary(h, userHome, opts.SearchBinDirs, opts.DisableSystemBinLookup)
+		cov.BinaryPath = binPath
+
+		switch h {
+		case "agy":
+			cov.ConfigDir = dirs.gemini
+			agySub := filepath.Join(dirs.gemini, "antigravity-cli")
+			pluginDir := filepath.Join(dirs.gemini, "config", "plugins", "cagey")
+			cov.Installed = binPath != "" || pathExists(agySub) || pathExists(pluginDir)
+			if cov.Installed {
+				cov.Protected, cov.Detail = checkAgyProtected(dirs.gemini)
+			}
+		case "claude":
+			cov.ConfigDir = dirs.claude
+			cov.Installed = binPath != "" || pathExists(dirs.claude)
+			if cov.Installed {
+				cov.Protected, cov.Detail = checkClaudeProtected(dirs.claude)
+			}
+		case "codex":
+			cov.ConfigDir = dirs.codex
+			cov.Installed = binPath != "" || pathExists(dirs.codex)
+			if cov.Installed {
+				cov.Protected, cov.Detail = checkCodexProtected(dirs.codex)
+			}
+		case "omp":
+			cov.ConfigDir = dirs.omp
+			cov.Installed = binPath != "" || pathExists(dirs.omp)
+			if cov.Installed {
+				cov.Protected, cov.Detail = checkPiStyleProtected(dirs.omp, "omp")
+			}
+		case "pi":
+			cov.ConfigDir = dirs.pi
+			cov.Installed = binPath != "" || pathExists(dirs.pi)
+			if cov.Installed {
+				cov.Protected, cov.Detail = checkPiStyleProtected(dirs.pi, "pi")
+			}
+		}
+
+		if !cov.Installed {
+			cov.Detail = "not installed"
+		} else if cov.Protected && cov.Detail == "" {
+			cov.Detail = "protected"
+		}
+		out = append(out, cov)
+	}
+	return out, nil
+}
+
+func pathExists(p string) bool {
+	if strings.TrimSpace(p) == "" {
+		return false
+	}
+	_, err := os.Stat(p)
+	return err == nil
+}
+
+func isExecutableFile(p string) bool {
+	fi, err := os.Stat(p)
+	return err == nil && !fi.IsDir() && fi.Mode()&0o111 != 0
+}
+
+func locateHarnessBinary(binName, userHome string, extraDirs []string, disableSystem bool) string {
+	for _, d := range extraDirs {
+		if strings.TrimSpace(d) == "" {
+			continue
+		}
+		cand := filepath.Join(d, binName)
+		if isExecutableFile(cand) {
+			return cand
+		}
+	}
+	if disableSystem {
+		return ""
+	}
+	if found, err := exec.LookPath(binName); err == nil && found != "" {
+		return found
+	}
+	var searchDirs []string
+	searchDirs = append(searchDirs, "/opt/homebrew/bin", "/usr/local/bin")
+	if userHome != "" {
+		searchDirs = append(searchDirs,
+			filepath.Join(userHome, ".local", "bin"),
+			filepath.Join(userHome, ".bun", "bin"),
+			filepath.Join(userHome, ".npm-global", "bin"),
+			filepath.Join(userHome, ".volta", "bin"),
+			filepath.Join(userHome, ".asdf", "shims"),
+			filepath.Join(userHome, ".local", "share", "mise", "shims"),
+			filepath.Join(userHome, ".cargo", "bin"),
+			filepath.Join(userHome, "go", "bin"),
+		)
+		if nvmBins, err := filepath.Glob(filepath.Join(userHome, ".nvm", "versions", "node", "*", "bin")); err == nil {
+			searchDirs = append(searchDirs, nvmBins...)
+		}
+	}
+	for _, d := range searchDirs {
+		cand := filepath.Join(d, binName)
+		if isExecutableFile(cand) {
+			return cand
+		}
+	}
+	return ""
+}
+
+func checkAgyProtected(geminiDir string) (bool, string) {
+	pluginDir := filepath.Join(geminiDir, "config", "plugins", "cagey")
+	pluginHooks, pErr := os.ReadFile(filepath.Join(pluginDir, "hooks.json"))
+	globalHooks, gErr := os.ReadFile(filepath.Join(geminiDir, "config", "hooks.json"))
+	hasPluginHook := pErr == nil && strings.Contains(string(pluginHooks), "hook")
+	hasGlobalHook := gErr == nil && strings.Contains(string(globalHooks), "cagey") && strings.Contains(string(globalHooks), "hook")
+	if !hasPluginHook && !hasGlobalHook {
+		return false, "missing Antigravity cagey PreToolUse hook"
+	}
+	if hasPluginHook && !hasGlobalHook {
+		cfgPath := filepath.Join(geminiDir, "config", "config.json")
+		if cfgRoot, cfgExisted, err := readJSONMap(cfgPath); err == nil && cfgExisted {
+			if pluginsMap, ok := cfgRoot["plugins"].(map[string]any); ok {
+				if cageyMap, ok := pluginsMap["cagey"].(map[string]any); ok {
+					if en, ok := cageyMap["enabled"].(bool); ok && !en {
+						return false, "cagey plugin disabled in config.json"
+					}
+				}
+			}
+		}
+	}
+	return true, "protected"
+}
+
+func hasCageyHookEntry(raw any, harnessHint string) bool {
+	arr, ok := raw.([]any)
+	if !ok {
+		return false
+	}
+	for _, item := range arr {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		inner, ok := m["hooks"].([]any)
+		if !ok {
+			continue
+		}
+		for _, h := range inner {
+			if hm, ok := h.(map[string]any); ok {
+				cmd, _ := hm["command"].(string)
+				if (strings.Contains(cmd, "cagey") && strings.Contains(cmd, "hook")) ||
+					(harnessHint != "" && strings.Contains(cmd, "hook --harness="+harnessHint)) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func checkClaudeProtected(claudeDir string) (bool, string) {
+	settingsPath := filepath.Join(claudeDir, "settings.json")
+	root, existed, err := readJSONMap(settingsPath)
+	if err != nil || !existed {
+		return false, "missing Claude settings.json hooks"
+	}
+	hooksObj, _ := root["hooks"].(map[string]any)
+	if hooksObj == nil || !hasCageyHookEntry(hooksObj["PreToolUse"], "claude") {
+		return false, "missing cagey PreToolUse hook in Claude settings.json"
+	}
+	return true, "protected"
+}
+
+func checkCodexProtected(codexDir string) (bool, string) {
+	hooksPath := filepath.Join(codexDir, "hooks.json")
+	hooksRoot, existed, err := readJSONMap(hooksPath)
+	if err != nil || !existed {
+		return false, "missing Codex hooks.json"
+	}
+	hooksObj, _ := hooksRoot["hooks"].(map[string]any)
+	if hooksObj == nil || !hasCageyHookEntry(hooksObj["PreToolUse"], "codex") {
+		return false, "missing cagey PreToolUse hook in Codex hooks.json"
+	}
+	return true, "protected"
+}
+
+func checkPiStyleProtected(rootDir, harnessName string) (bool, string) {
+	extPath := filepath.Join(rootDir, "agent", "extensions", "cagey.ts")
+	data, err := os.ReadFile(extPath)
+	if err != nil || len(bytes.TrimSpace(data)) == 0 {
+		return false, fmt.Sprintf("missing %s cagey.ts extension", harnessName)
+	}
+	return true, "protected"
+}
+
+// RefreshExistingPiExtensions updates already-installed omp/pi cagey.ts extensions in place on daemon
+// startup so upgraded cagey binaries keep their zero-dep TypeScript shim current without touching unconfigured agents.
+func RefreshExistingPiExtensions(cageyBin, userHomeOverride string) {
+	if strings.TrimSpace(cageyBin) == "" {
+		return
+	}
+	dirs, err := resolveAllHomes("", "", "", "", "")
+	if err != nil {
+		return
+	}
+	if strings.TrimSpace(userHomeOverride) != "" {
+		uh := paths.RealPathClean(userHomeOverride)
+		dirs.omp = filepath.Join(uh, ".omp")
+		dirs.pi = filepath.Join(uh, ".pi")
+	}
+	for _, pair := range []struct {
+		name string
+		dir  string
+	}{
+		{"omp", dirs.omp},
+		{"pi", dirs.pi},
+	} {
+		extPath := filepath.Join(pair.dir, "agent", "extensions", "cagey.ts")
+		existing, err := os.ReadFile(extPath)
+		if err != nil || len(bytes.TrimSpace(existing)) == 0 {
+			continue
+		}
+		rendered := RenderPiExtensionTS(cageyBin, pair.name)
+		if !bytes.Equal(existing, rendered) {
+			_ = paths.WritePublicFile(extPath, rendered)
+		}
+	}
 }
 
 // --- 1. Antigravity (`agy`) Adapter ---

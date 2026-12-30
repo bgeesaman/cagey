@@ -31,6 +31,7 @@ type Options struct {
 	ForensicsMode bool   // false = 5 narrow coding-session `request_*` tools; true = 10 forensic & proposal tools
 	WorkspacePath string
 	SessionID     string
+	ToolCallID    string
 	UserHome      string
 }
 
@@ -40,6 +41,7 @@ type Server struct {
 	forensicsMode bool
 	workspacePath string
 	sessionID     string
+	toolCallID    string
 	userHome      string
 }
 
@@ -77,6 +79,7 @@ func New(opts Options) (*Server, error) {
 		forensicsMode: opts.ForensicsMode,
 		workspacePath: paths.RealPathClean(ws),
 		sessionID:     sess,
+		toolCallID:    strings.TrimSpace(opts.ToolCallID),
 		userHome:      opts.UserHome,
 	}, nil
 }
@@ -225,7 +228,7 @@ func (s *Server) handleRequest(ctx context.Context, req rpcRequest) rpcResponse 
 				},
 				"serverInfo": map[string]any{
 					"name":    srvName,
-					"version": "0.1.0",
+					"version": "0.2.0",
 				},
 			},
 		}
@@ -310,7 +313,7 @@ func (s *Server) CallCodingRequestTool(
 	}
 
 	ws := s.workspacePath
-	sessID := s.sessionID
+	sessID := strings.TrimSpace(s.sessionID)
 	if argWS := getStr(args, "workspace"); argWS != "" {
 		ws = paths.RealPathClean(argWS)
 	} else {
@@ -321,10 +324,25 @@ func (s *Server) CallCodingRequestTool(
 		if s.shouldInferWorkspaceFromRecentSession(ws) {
 			if inferredWS, inferredSess := s.inferActiveSessionWorkspace(ctx); inferredWS != "" {
 				ws = inferredWS
-				if sessID == "" {
+				if sessID == "" || sessID == "default" {
 					sessID = inferredSess
 				}
 			}
+		}
+	}
+	if sessID == "" || sessID == "default" {
+		if inferredSess := s.inferActiveSessionForWorkspace(ctx, ws); inferredSess != "" {
+			sessID = inferredSess
+		}
+	}
+	tcID := s.toolCallID
+	if tcID == "" {
+		inferredTC, inferredSess := s.inferRecentRequestToolCall(ctx, ws, lower)
+		if inferredTC != "" {
+			tcID = inferredTC
+		}
+		if (sessID == "" || sessID == "default") && inferredSess != "" {
+			sessID = inferredSess
 		}
 	}
 
@@ -398,6 +416,9 @@ func (s *Server) CallCodingRequestTool(
 		overrideRule = customRule
 		if !ok {
 			if overrideRule != nil && overrideRule.Action == trust.ActionDeny {
+				if overrideRule.Scope.SessionKey == "" && (overrideRule.Scope.Type == trust.ScopeSession || overrideRule.Scope.Type == trust.ScopeOnce) {
+					overrideRule.Scope.SessionKey = s.resolveRuleSessionKey(sessID, overrideRule)
+				}
 				_ = s.commitOperatorDenyRule(ctx, ws, *overrideRule, getStr(args, "rationale"))
 			}
 			return map[string]any{
@@ -440,6 +461,7 @@ func (s *Server) CallCodingRequestTool(
 			}
 		}
 		rationale := getStr(args, "rationale")
+		ruleSessionKey := s.resolveRuleSessionKey(sessID, overrideRule)
 		if approvalAction == string(approval.ActionAllowOnce) || customScope == trust.ScopeSession || customScope == trust.ScopeOnce {
 			ephScope := trust.ScopeSession
 			if customScope == trust.ScopeOnce {
@@ -448,8 +470,9 @@ func (s *Server) CallCodingRequestTool(
 			_, err := s.commitEphemeralNetworkRule(ctx, ws, trust.Rule{
 				Action: ruleAction,
 				Scope: trust.RuleScope{
-					Type:      ephScope,
-					Workspace: ws,
+					Type:       ephScope,
+					Workspace:  ws,
+					SessionKey: ruleSessionKey,
 				},
 				Match: trust.RuleMatch{
 					Host:    host,
@@ -458,7 +481,9 @@ func (s *Server) CallCodingRequestTool(
 					Path:    pathGlob,
 					Headers: headers,
 				},
-				Rationale: rationale,
+				Rationale:        rationale,
+				SourceToolCallID: tcID,
+				SourceSessionKey: ruleSessionKey,
 			})
 			if err != nil {
 				return map[string]any{"error": err.Error()}, true, nil
@@ -479,7 +504,9 @@ func (s *Server) CallCodingRequestTool(
 					Path:    pathGlob,
 					Headers: headers,
 				},
-				Rationale: rationale,
+				Rationale:        rationale,
+				SourceToolCallID: tcID,
+				SourceSessionKey: ruleSessionKey,
 			})
 			if err != nil {
 				return map[string]any{"error": err.Error()}, true, nil
@@ -495,7 +522,9 @@ func (s *Server) CallCodingRequestTool(
 				Path:    pathGlob,
 				Headers: headers,
 			},
-			Rationale: rationale,
+			Rationale:        rationale,
+			SourceToolCallID: tcID,
+			SourceSessionKey: ruleSessionKey,
 		})
 		if err != nil {
 			return map[string]any{"error": err.Error()}, true, nil
@@ -506,8 +535,9 @@ func (s *Server) CallCodingRequestTool(
 		rawPath := getStr(args, "path")
 		mode := strings.ToLower(strings.TrimSpace(getStr(args, "mode")))
 		rationale := getStr(args, "rationale")
+		ruleSessionKey := s.resolveRuleSessionKey(sessID, overrideRule)
 		if strings.HasPrefix(mode, "dotenv-") {
-			if _, err := s.commitDotenvGrant(ctx, ws, rawPath, mode, rationale); err != nil {
+			if _, err := s.commitDotenvGrant(ctx, ws, rawPath, mode, rationale, tcID, ruleSessionKey); err != nil {
 				return map[string]any{"error": err.Error()}, true, nil
 			}
 			return map[string]any{"status": "granted"}, false, nil
@@ -518,12 +548,12 @@ func (s *Server) CallCodingRequestTool(
 		}
 		target = paths.RealPathClean(target)
 		if approvalAction == string(approval.ActionAllowOnce) {
-			if _, err := s.commitEphemeralMountGrant(ctx, ws, target, mode, rationale); err != nil {
+			if _, err := s.commitEphemeralMountGrant(ctx, ws, target, mode, rationale, tcID, ruleSessionKey); err != nil {
 				return map[string]any{"error": err.Error()}, true, nil
 			}
 			return map[string]any{"status": "granted_session"}, false, nil
 		}
-		if _, err := s.commitMountGrant(ctx, ws, target, mode, rationale); err != nil {
+		if _, err := s.commitMountGrant(ctx, ws, target, mode, rationale, tcID, ruleSessionKey); err != nil {
 			return map[string]any{"error": err.Error()}, true, nil
 		}
 		return map[string]any{"status": "granted"}, false, nil
@@ -532,13 +562,14 @@ func (s *Server) CallCodingRequestTool(
 		mode := strings.ToLower(strings.TrimSpace(getStr(args, "mode")))
 		ports := getIntSlice(args, "ports")
 		rationale := getStr(args, "rationale")
+		ruleSessionKey := s.resolveRuleSessionKey(sessID, overrideRule)
 		if approvalAction == string(approval.ActionAllowOnce) {
-			if _, err := s.commitEphemeralLocalhostGrant(ctx, ws, mode, ports, rationale); err != nil {
+			if _, err := s.commitEphemeralLocalhostGrant(ctx, ws, mode, ports, rationale, tcID, ruleSessionKey); err != nil {
 				return map[string]any{"error": err.Error()}, true, nil
 			}
 			return map[string]any{"status": "granted_session"}, false, nil
 		}
-		if _, err := s.commitLocalhostGrant(ctx, ws, mode, ports, rationale); err != nil {
+		if _, err := s.commitLocalhostGrant(ctx, ws, mode, ports, rationale, tcID, ruleSessionKey); err != nil {
 			return map[string]any{"error": err.Error()}, true, nil
 		}
 		return map[string]any{"status": "granted"}, false, nil
@@ -571,13 +602,16 @@ func (s *Server) CallCodingRequestTool(
 			}
 		}
 		rationale := getStr(args, "rationale")
+		ruleSessionKey := s.resolveRuleSessionKey(sessID, overrideRule)
 		bindingSpec := trust.CredentialBinding{
-			Provider:   prov,
-			Profile:    prof,
-			EnvVar:     getStr(args, "env_var"),
-			DotenvFile: getStr(args, "dotenv_file"),
-			Hosts:      hosts,
-			Rationale:  rationale,
+			Provider:         prov,
+			Profile:          prof,
+			EnvVar:           getStr(args, "env_var"),
+			DotenvFile:       getStr(args, "dotenv_file"),
+			Hosts:            hosts,
+			Rationale:        rationale,
+			SourceToolCallID: tcID,
+			SourceSessionKey: ruleSessionKey,
 		}
 
 		if approvalAction == string(approval.ActionAllowOnce) || (overrideRule != nil && (overrideRule.Scope.Type == trust.ScopeSession || overrideRule.Scope.Type == trust.ScopeOnce)) {
@@ -590,11 +624,16 @@ func (s *Server) CallCodingRequestTool(
 					if nh == "" {
 						continue
 					}
+					ephScope := trust.ScopeSession
+					if overrideRule != nil && overrideRule.Scope.Type == trust.ScopeOnce {
+						ephScope = trust.ScopeOnce
+					}
 					if _, err := s.commitEphemeralNetworkRule(ctx, ws, trust.Rule{
 						Action: trust.ActionAllow,
 						Scope: trust.RuleScope{
-							Type:      trust.ScopeSession,
-							Workspace: ws,
+							Type:       ephScope,
+							Workspace:  ws,
+							SessionKey: ruleSessionKey,
 						},
 						Match: trust.RuleMatch{
 							Host:    nh,
@@ -603,7 +642,9 @@ func (s *Server) CallCodingRequestTool(
 							Path:    pathGlob,
 							Headers: netHeaders,
 						},
-						Rationale: rationale,
+						Rationale:        rationale,
+						SourceToolCallID: tcID,
+						SourceSessionKey: ruleSessionKey,
 					}); err != nil {
 						return map[string]any{"error": err.Error()}, true, nil
 					}
@@ -618,7 +659,7 @@ func (s *Server) CallCodingRequestTool(
 		if prov == "ssh" {
 			for _, h := range hosts {
 				if !strings.Contains(h, "*") {
-					_, _ = s.commitSSHHost(ctx, ws, h, 22, rationale)
+					_, _ = s.commitSSHHost(ctx, ws, h, 22, rationale, tcID, ruleSessionKey)
 				}
 			}
 		} else if grantL7Rules {
@@ -636,7 +677,9 @@ func (s *Server) CallCodingRequestTool(
 						Path:    pathGlob,
 						Headers: netHeaders,
 					},
-					Rationale: rationale,
+					Rationale:        rationale,
+					SourceToolCallID: tcID,
+					SourceSessionKey: ruleSessionKey,
 				}); err != nil {
 					return map[string]any{"error": err.Error()}, true, nil
 				}
@@ -922,13 +965,13 @@ func (s *Server) commitNetworkRule(ctx context.Context, ws string, r trust.Rule)
 	return eng.AddProjectNetworkRule(ws, r)
 }
 
-func (s *Server) commitMountGrant(ctx context.Context, ws, path, mode, rationale string) (trust.MountGrant, error) {
+func (s *Server) commitMountGrant(ctx context.Context, ws, path, mode, rationale, tcID, sessKey string) (trust.MountGrant, error) {
 	c, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	if resp, err := ipc.CallAdmin(c, s.layout.AdminSockPath, ipc.AdminRequest{
 		Type:          "grant_project_mount",
 		WorkspacePath: ws,
-		Mount:         &trust.MountGrant{Path: path, Mode: mode, Rationale: rationale},
+		Mount:         &trust.MountGrant{Path: path, Mode: mode, Rationale: rationale, SourceToolCallID: tcID, SourceSessionKey: sessKey},
 	}); err == nil {
 		if !resp.OK {
 			return trust.MountGrant{}, errors.New(resp.Err)
@@ -943,16 +986,20 @@ func (s *Server) commitMountGrant(ctx context.Context, ws, path, mode, rationale
 		return trust.MountGrant{}, err
 	}
 	defer eng.Close()
-	return eng.AddProjectMount(ws, path, mode, rationale)
+	g, err := eng.AddProjectMount(ws, path, mode, rationale)
+	if err == nil {
+		eng.SetGrantProvenance(ws, g.ID, tcID, sessKey)
+	}
+	return g, err
 }
 
-func (s *Server) commitDotenvGrant(ctx context.Context, ws, relPath, mode, rationale string) (trust.DotenvFileGrant, error) {
+func (s *Server) commitDotenvGrant(ctx context.Context, ws, relPath, mode, rationale, tcID, sessKey string) (trust.DotenvFileGrant, error) {
 	c, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	if resp, err := ipc.CallAdmin(c, s.layout.AdminSockPath, ipc.AdminRequest{
 		Type:          "grant_project_dotenv",
 		WorkspacePath: ws,
-		DotenvGrant:   &trust.DotenvFileGrant{RelPath: relPath, Mode: mode, Rationale: rationale},
+		DotenvGrant:   &trust.DotenvFileGrant{RelPath: relPath, Mode: mode, Rationale: rationale, SourceToolCallID: tcID, SourceSessionKey: sessKey},
 	}); err == nil {
 		if !resp.OK {
 			return trust.DotenvFileGrant{}, errors.New(resp.Err)
@@ -967,16 +1014,20 @@ func (s *Server) commitDotenvGrant(ctx context.Context, ws, relPath, mode, ratio
 		return trust.DotenvFileGrant{}, err
 	}
 	defer eng.Close()
-	return eng.AddProjectDotenvDirect(ws, relPath, mode, rationale)
+	g, err := eng.AddProjectDotenvDirect(ws, relPath, mode, rationale)
+	if err == nil {
+		eng.SetGrantProvenance(ws, g.ID, tcID, sessKey)
+	}
+	return g, err
 }
 
-func (s *Server) commitLocalhostGrant(ctx context.Context, ws, mode string, ports []int, rationale string) (trust.LocalhostGrant, error) {
+func (s *Server) commitLocalhostGrant(ctx context.Context, ws, mode string, ports []int, rationale, tcID, sessKey string) (trust.LocalhostGrant, error) {
 	c, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	if resp, err := ipc.CallAdmin(c, s.layout.AdminSockPath, ipc.AdminRequest{
 		Type:          "grant_project_localhost",
 		WorkspacePath: ws,
-		Localhost:     &trust.LocalhostGrant{Mode: mode, Ports: ports, Rationale: rationale},
+		Localhost:     &trust.LocalhostGrant{Mode: mode, Ports: ports, Rationale: rationale, SourceToolCallID: tcID, SourceSessionKey: sessKey},
 	}); err == nil {
 		if !resp.OK {
 			return trust.LocalhostGrant{}, errors.New(resp.Err)
@@ -991,16 +1042,20 @@ func (s *Server) commitLocalhostGrant(ctx context.Context, ws, mode string, port
 		return trust.LocalhostGrant{}, err
 	}
 	defer eng.Close()
-	return eng.SetProjectLocalhost(ws, mode, ports, rationale)
+	g, err := eng.SetProjectLocalhost(ws, mode, ports, rationale)
+	if err == nil {
+		eng.SetGrantProvenance(ws, g.ID, tcID, sessKey)
+	}
+	return g, err
 }
 
-func (s *Server) commitEphemeralMountGrant(ctx context.Context, ws, path, mode, rationale string) (trust.MountGrant, error) {
+func (s *Server) commitEphemeralMountGrant(ctx context.Context, ws, path, mode, rationale, tcID, sessKey string) (trust.MountGrant, error) {
 	c, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	resp, err := ipc.CallAdmin(c, s.layout.AdminSockPath, ipc.AdminRequest{
 		Type:          "grant_ephemeral_mount",
 		WorkspacePath: ws,
-		Mount:         &trust.MountGrant{Path: path, Mode: mode, Rationale: rationale},
+		Mount:         &trust.MountGrant{Path: path, Mode: mode, Rationale: rationale, SourceToolCallID: tcID, SourceSessionKey: sessKey},
 	})
 	if err != nil {
 		return trust.MountGrant{}, err
@@ -1014,13 +1069,13 @@ func (s *Server) commitEphemeralMountGrant(ctx context.Context, ws, path, mode, 
 	return out, nil
 }
 
-func (s *Server) commitEphemeralLocalhostGrant(ctx context.Context, ws, mode string, ports []int, rationale string) (trust.LocalhostGrant, error) {
+func (s *Server) commitEphemeralLocalhostGrant(ctx context.Context, ws, mode string, ports []int, rationale, tcID, sessKey string) (trust.LocalhostGrant, error) {
 	c, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	resp, err := ipc.CallAdmin(c, s.layout.AdminSockPath, ipc.AdminRequest{
 		Type:          "grant_ephemeral_localhost",
 		WorkspacePath: ws,
-		Localhost:     &trust.LocalhostGrant{Mode: mode, Ports: ports, Rationale: rationale},
+		Localhost:     &trust.LocalhostGrant{Mode: mode, Ports: ports, Rationale: rationale, SourceToolCallID: tcID, SourceSessionKey: sessKey},
 	})
 	if err != nil {
 		return trust.LocalhostGrant{}, err
@@ -1078,13 +1133,13 @@ func (s *Server) commitCredentialBinding(ctx context.Context, ws string, cb trus
 	return eng.AddProjectCredentialBinding(ws, cb)
 }
 
-func (s *Server) commitSSHHost(ctx context.Context, ws, host string, port int, rationale string) (trust.SSHHostGrant, error) {
+func (s *Server) commitSSHHost(ctx context.Context, ws, host string, port int, rationale, tcID, sessKey string) (trust.SSHHostGrant, error) {
 	c, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	if resp, err := ipc.CallAdmin(c, s.layout.AdminSockPath, ipc.AdminRequest{
 		Type:          "grant_project_ssh",
 		WorkspacePath: ws,
-		SSHGrant:      &trust.SSHHostGrant{Host: host, Port: port, Rationale: rationale},
+		SSHGrant:      &trust.SSHHostGrant{Host: host, Port: port, Rationale: rationale, SourceToolCallID: tcID, SourceSessionKey: sessKey},
 	}); err == nil && resp.OK {
 		raw, _ := json.Marshal(resp.Data)
 		var out trust.SSHHostGrant
@@ -1096,7 +1151,11 @@ func (s *Server) commitSSHHost(ctx context.Context, ws, host string, port int, r
 		return trust.SSHHostGrant{}, err
 	}
 	defer eng.Close()
-	return eng.AddProjectSSHHost(ws, host, port, rationale)
+	g, err := eng.AddProjectSSHHost(ws, host, port, rationale)
+	if err == nil {
+		eng.SetGrantProvenance(ws, g.ID, tcID, sessKey)
+	}
+	return g, err
 }
 
 // --- Forensic Mode (`cagey mcp --forensics`: 10 tools) ---
@@ -1842,6 +1901,101 @@ func (s *Server) shouldInferWorkspaceFromRecentSession(ws string) bool {
 		return true
 	}
 	return false
+}
+
+func (s *Server) resolveRuleSessionKey(sessID string, overrideRule *trust.Rule) string {
+	if overrideRule != nil && strings.TrimSpace(overrideRule.Scope.SessionKey) != "" {
+		return strings.TrimSpace(overrideRule.Scope.SessionKey)
+	}
+	h := strings.TrimSpace(s.harness)
+	if h == "" {
+		h = "agy"
+	}
+	cleanSess := strings.TrimSpace(sessID)
+	if cleanSess != "" && cleanSess != "default" {
+		return fmt.Sprintf("%s:conv:%s", h, cleanSess)
+	}
+	return h + ":default"
+}
+
+func (s *Server) inferRecentRequestToolCall(ctx context.Context, ws, lowerTool string) (string, string) {
+	cleanWS := paths.RealPathClean(ws)
+	if s.layout == nil || s.layout.DBPath == "" {
+		return "", ""
+	}
+	st, err := store.OpenReadOnly(s.layout.DBPath)
+	if err != nil {
+		return "", ""
+	}
+	defer st.Close()
+
+	qCtx, cancel := context.WithTimeout(ctx, 750*time.Millisecond)
+	defer cancel()
+	tcs, err := st.QueryToolCalls(qCtx, store.QueryToolCallsFilter{
+		Since: time.Now().UTC().Add(-5 * time.Minute).Format(time.RFC3339Nano),
+		Limit: 20,
+	})
+	if err != nil {
+		return "", ""
+	}
+	for _, tc := range tcs {
+		if s.harness != "" && !strings.EqualFold(tc.Harness, s.harness) {
+			continue
+		}
+		tcWS := paths.RealPathClean(tc.WorkspacePath)
+		if tcWS == "" {
+			tcWS = paths.RealPathClean(tc.Cwd)
+		}
+		if cleanWS != "" && tcWS != "" && tcWS != cleanWS {
+			continue
+		}
+		lowName := strings.ToLower(tc.ToolName)
+		matchesTool := strings.Contains(lowName, lowerTool) ||
+			(lowName == "call_mcp_tool" && strings.Contains(strings.ToLower(tc.ArgsJSON), lowerTool))
+		if !matchesTool {
+			continue
+		}
+		return tc.ToolCallID, strings.TrimSpace(tc.ConversationID)
+	}
+	return "", ""
+}
+
+func (s *Server) inferActiveSessionForWorkspace(ctx context.Context, ws string) string {
+	cleanWS := paths.RealPathClean(ws)
+	if cleanWS == "" || s.layout == nil || s.layout.DBPath == "" {
+		return ""
+	}
+	st, err := store.OpenReadOnly(s.layout.DBPath)
+	if err != nil {
+		return ""
+	}
+	defer st.Close()
+
+	qCtx, cancel := context.WithTimeout(ctx, 750*time.Millisecond)
+	defer cancel()
+	list, err := st.ListSessions(qCtx, store.ListSessionsFilter{
+		Harness: s.harness,
+		Limit:   12,
+	})
+	if err != nil {
+		return ""
+	}
+	cutoff := time.Now().UTC().Add(-2 * time.Hour)
+	for _, sm := range list {
+		if paths.RealPathClean(sm.WorkspacePath) != cleanWS {
+			continue
+		}
+		if sm.LastSeenAt != "" {
+			if ts, pErr := time.Parse(time.RFC3339Nano, sm.LastSeenAt); pErr == nil && ts.Before(cutoff) {
+				continue
+			}
+		}
+		cid := strings.TrimSpace(sm.ConversationID)
+		if cid != "" && cid != "default" {
+			return cid
+		}
+	}
+	return ""
 }
 
 func (s *Server) inferActiveSessionWorkspace(ctx context.Context) (string, string) {

@@ -59,6 +59,7 @@ public final class AppState: ObservableObject {
     @Published public var proposals: [RuleProposalRow] = []
     @Published public var activeRules: [ActiveRuleRow] = []
     @Published public var projects: [ProjectProfileModel] = []
+    @Published public var harnesses: [HarnessCoverageModel] = []
     @Published public var recentBlockedHosts: [BlockedHostStat] = []
     @Published public var focusedTrustWorkspacePath: String? = nil
     @Published public var focusedTrustGrantID: String? = nil
@@ -104,6 +105,10 @@ public final class AppState: ObservableObject {
     public var hasAnyActiveBypass: Bool {
         if globalMode == "bypass" { return true }
         return projects.contains { $0.resolvedProjectMode == "bypass" }
+    }
+
+    public var unprotectedHarnesses: [HarnessCoverageModel] {
+        harnesses.filter { $0.needsAttention }
     }
 
     public var globalModeBadgeText: String {
@@ -225,6 +230,9 @@ public final class AppState: ObservableObject {
             if let projs = msg.projects {
                 self.projects = projs
             }
+            if let hs = msg.harnesses {
+                self.harnesses = hs
+            }
             if msg.persistentRules != nil || msg.ephemeralRules != nil {
                 var combined: [ActiveRuleRow] = []
                 for r in (msg.ephemeralRules ?? []) {
@@ -312,6 +320,18 @@ public final class AppState: ObservableObject {
         let ws = Self.cleanWorkspacePath(workspacePath)
         guard !ws.isEmpty else { return }
         ipcClient?.send(UIOutboundCommand(type: "set_project_mode", mode: "end_bypass", workspacePath: ws))
+    }
+
+    public func protectHarness(_ harnessName: String) {
+        let h = harnessName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !h.isEmpty else { return }
+        ipcClient?.send(UIOutboundCommand(type: "protect_harness", harness: h))
+    }
+
+    public func setHarnessIgnored(_ harnessName: String, ignored: Bool) {
+        let h = harnessName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !h.isEmpty else { return }
+        ipcClient?.send(UIOutboundCommand(type: "ignore_harness", harness: h, ignored: ignored))
     }
 
     public func resolvePending(action: String, customRule: CustomRulePayload?) {
@@ -426,9 +446,12 @@ public final class AppState: ObservableObject {
             guard !ruleWS.isEmpty, !rqWS.isEmpty else { return false }
             guard rqWS == ruleWS || rqWS.hasPrefix(ruleWS + "/") else { return false }
         case "session", "once":
-            let skMatch = (rule.scope.sessionKey != nil && !(rule.scope.sessionKey!.isEmpty) && rule.scope.sessionKey == rq.sessionKey)
-            let wsMatch = (!ruleWS.isEmpty && !rqWS.isEmpty && (rqWS == ruleWS || rqWS.hasPrefix(ruleWS + "/")))
-            guard skMatch || wsMatch else { return false }
+            if let sk = rule.scope.sessionKey?.trimmingCharacters(in: .whitespacesAndNewlines), !sk.isEmpty {
+                guard sk == rq.sessionKey else { return false }
+            } else {
+                let wsMatch = (!ruleWS.isEmpty && !rqWS.isEmpty && (rqWS == ruleWS || rqWS.hasPrefix(ruleWS + "/")))
+                guard wsMatch else { return false }
+            }
         default:
             return false
         }
@@ -660,12 +683,26 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let menu = NSMenu()
-        let hdrText = state.ipcConnected
-            ? "cagey: Global \(state.globalModeBadgeText)"
-            : "cagey: Daemon Offline"
-        let hdrItem = NSMenuItem(title: hdrText, action: nil, keyEquivalent: "")
-        hdrItem.isEnabled = false
-        menu.addItem(hdrItem)
+
+        let inspectorItem = NSMenuItem(title: "Open Inspector...", action: #selector(openInspectorTraffic), keyEquivalent: "i")
+        inspectorItem.target = self
+        menu.addItem(inspectorItem)
+
+        if state.pendingProposalCount > 0 {
+            let proposalsItem = NSMenuItem(
+                title: "Pending Rule Proposals (\(state.pendingProposalCount))...",
+                action: #selector(openInspectorProposals),
+                keyEquivalent: "p"
+            )
+            proposalsItem.target = self
+            menu.addItem(proposalsItem)
+        }
+
+        if !state.ipcConnected {
+            let offlineItem = NSMenuItem(title: "⚠️ Daemon Offline", action: nil, keyEquivalent: "")
+            offlineItem.isEnabled = false
+            menu.addItem(offlineItem)
+        }
 
         if let tap = state.activeTaps.first {
             let tapItem = NSMenuItem(title: "🔑 \(tap.message)", action: nil, keyEquivalent: "")
@@ -673,10 +710,15 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             menu.addItem(tapItem)
         }
 
-        if !state.activeListeners.isEmpty {
-            let lsItem = NSMenuItem(title: "Listeners: \(state.activeListeners.joined(separator: ", "))", action: nil, keyEquivalent: "")
-            lsItem.isEnabled = false
-            menu.addItem(lsItem)
+        for h in state.unprotectedHarnesses {
+            let warnItem = NSMenuItem(
+                title: "⚠️ \(h.harness) not protected — Enable cagey",
+                action: #selector(selectProtectHarnessItem(_:)),
+                keyEquivalent: ""
+            )
+            warnItem.target = self
+            warnItem.representedObject = h.harness
+            menu.addItem(warnItem)
         }
 
         menu.addItem(.separator())
@@ -685,7 +727,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         globalHdr.isEnabled = false
         menu.addItem(globalHdr)
 
-        addGlobalModeItem(to: menu, title: "Active (Enforce Project Modes)", modeValue: "active", current: state.globalMode == "active")
+        addGlobalModeItem(to: menu, title: "Active", modeValue: "active", current: state.globalMode == "active")
         addGlobalModeItem(to: menu, title: "Lockdown (Block All)", modeValue: "lockdown", current: state.globalMode == "lockdown")
 
         let globalBypassRoot = NSMenuItem(title: state.globalMode == "bypass" ? "Bypass (\(state.globalModeBadgeText))" : "Bypass (Allow All)", action: nil, keyEquivalent: "")
@@ -767,34 +809,59 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         projectsRoot.submenu = projectsMenu
         menu.addItem(projectsRoot)
 
-        menu.addItem(.separator())
+        let installedAgents = state.harnesses.filter { $0.installed }
+        if !installedAgents.isEmpty {
+            let unprotCount = state.unprotectedHarnesses.count
+            let agentsTitle = unprotCount > 0 ? "Agents (\(unprotCount) Unprotected)" : "Agents"
+            let agentsRoot = NSMenuItem(title: agentsTitle, action: nil, keyEquivalent: "")
+            let agentsMenu = NSMenu()
 
-        let inspectorItem = NSMenuItem(title: "Open Cagey Inspector...", action: #selector(openInspectorTraffic), keyEquivalent: "i")
-        inspectorItem.target = self
-        menu.addItem(inspectorItem)
+            for h in installedAgents {
+                if h.protected {
+                    let okItem = NSMenuItem(title: "\(h.harness) — Protected", action: nil, keyEquivalent: "")
+                    okItem.state = .on
+                    okItem.isEnabled = false
+                    agentsMenu.addItem(okItem)
+                } else {
+                    let statusLabel = h.isIgnored ? "Ignored" : "Not Protected"
+                    let hRoot = NSMenuItem(title: "\(h.harness) — \(statusLabel)", action: nil, keyEquivalent: "")
+                    let hSub = NSMenu()
 
-        let proposalsItem = NSMenuItem(
-            title: "Pending Rule Proposals (\(state.pendingProposalCount))...",
-            action: #selector(openInspectorProposals),
-            keyEquivalent: "p"
-        )
-        proposalsItem.target = self
-        menu.addItem(proposalsItem)
+                    if let det = h.detail, !det.isEmpty {
+                        let detItem = NSMenuItem(title: det, action: nil, keyEquivalent: "")
+                        detItem.isEnabled = false
+                        hSub.addItem(detItem)
+                        hSub.addItem(.separator())
+                    }
 
-        if !state.recentBlockedHosts.isEmpty {
-            menu.addItem(.separator())
-            let blockedHdr = NSMenuItem(title: "Recent Blocked Hosts", action: nil, keyEquivalent: "")
-            blockedHdr.isEnabled = false
-            menu.addItem(blockedHdr)
-            for b in state.recentBlockedHosts {
-                let bi = NSMenuItem(title: "  \(b.host) (\(b.count))", action: #selector(openInspectorTraffic), keyEquivalent: "")
-                bi.target = self
-                menu.addItem(bi)
+                    let enableItem = NSMenuItem(
+                        title: "Protect \(h.harness) Now",
+                        action: #selector(selectProtectHarnessItem(_:)),
+                        keyEquivalent: ""
+                    )
+                    enableItem.target = self
+                    enableItem.representedObject = h.harness
+                    hSub.addItem(enableItem)
+
+                    let igItem = NSMenuItem(
+                        title: h.isIgnored ? "Stop Ignoring \(h.harness)" : "Ignore \(h.harness)",
+                        action: #selector(selectToggleIgnoreHarnessItem(_:)),
+                        keyEquivalent: ""
+                    )
+                    igItem.target = self
+                    igItem.representedObject = [h.harness, h.isIgnored ? "false" : "true"]
+                    hSub.addItem(igItem)
+
+                    hRoot.submenu = hSub
+                    agentsMenu.addItem(hRoot)
+                }
             }
+            agentsRoot.submenu = agentsMenu
+            menu.addItem(agentsRoot)
         }
 
         menu.addItem(.separator())
-        let quitItem = NSMenuItem(title: "Quit cagey-ui", action: #selector(quitApp), keyEquivalent: "q")
+        let quitItem = NSMenuItem(title: "Quit cagey (UI)", action: #selector(quitApp), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
 
@@ -842,6 +909,16 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func selectEndProjectBypassItem(_ sender: NSMenuItem) {
         guard let ws = sender.representedObject as? String else { return }
         state.endProjectBypass(workspacePath: ws)
+    }
+
+    @objc private func selectProtectHarnessItem(_ sender: NSMenuItem) {
+        guard let h = sender.representedObject as? String else { return }
+        state.protectHarness(h)
+    }
+
+    @objc private func selectToggleIgnoreHarnessItem(_ sender: NSMenuItem) {
+        guard let pair = sender.representedObject as? [String], pair.count == 2 else { return }
+        state.setHarnessIgnored(pair[0], ignored: pair[1] == "true")
     }
 
     @objc private func openInspectorTraffic() {
@@ -1190,7 +1267,7 @@ enum SelfTestRunner {
             }
             guard cfd >= 0 else { return }
             let payload = """
-            {"type":"state_snapshot","globalMode":"active","defaultProjectMode":"steady","bypassDefaultMinutes":5,"activeListeners":["proxy=127.0.0.1:11111"],"pendingProposalCount":2,"recentBlockedCount":1,"projects":[{"version":1,"workspaceId":"cagey-ws-11223344","workspacePath":"/tmp/cagey-ws","mode":"steady","effectiveMode":"steady","networkRules":[{"id":"net-1","action":"allow","scope":{"type":"workspace","workspace":"/tmp/cagey-ws"},"match":{"host":"storage.googleapis.com","methods":["GET"],"path":"/**"}}],"filesystemMounts":[{"id":"mnt-1","path":"/Users/test/Library/Caches/go-build","mode":"read-write"}],"localhost":{"id":"lh-1","mode":"ephemeral-test"},"sshHosts":[{"id":"ssh-1","host":"github.com","port":22}],"dotenvPolicy":{"mode":"kernel-denied","directFiles":[]},"allowedMcpTools":[{"id":"mcp-1","entry":"github:get_issue"}],"credentialBindings":[{"id":"cred-1","provider":"gcloud","profile":"default","hosts":["storage.googleapis.com"]}],"hostCommands":[{"id":"hc-1","argvPrefix":["docker","ps"],"lifetime":"workspace"}]}]}
+            {"type":"state_snapshot","globalMode":"active","defaultProjectMode":"steady","bypassDefaultMinutes":5,"activeListeners":["proxy=127.0.0.1:11111"],"harnesses":[{"harness":"agy","installed":true,"protected":true},{"harness":"omp","installed":true,"protected":false,"detail":"missing omp cagey.ts extension"}],"pendingProposalCount":2,"recentBlockedCount":1,"projects":[{"version":1,"workspaceId":"cagey-ws-11223344","workspacePath":"/tmp/cagey-ws","mode":"steady","effectiveMode":"steady","networkRules":[{"id":"net-1","action":"allow","scope":{"type":"workspace","workspace":"/tmp/cagey-ws"},"match":{"host":"storage.googleapis.com","methods":["GET"],"path":"/**"}}],"filesystemMounts":[{"id":"mnt-1","path":"/Users/test/Library/Caches/go-build","mode":"read-write"}],"localhost":{"id":"lh-1","mode":"ephemeral-test"},"sshHosts":[{"id":"ssh-1","host":"github.com","port":22}],"dotenvPolicy":{"mode":"kernel-denied","directFiles":[]},"allowedMcpTools":[{"id":"mcp-1","entry":"github:get_issue"}],"credentialBindings":[{"id":"cred-1","provider":"gcloud","profile":"default","hosts":["storage.googleapis.com"]}],"hostCommands":[{"id":"hc-1","argvPrefix":["docker","ps"],"lifetime":"workspace"}]}]}
             """.trimmingCharacters(in: .whitespacesAndNewlines) + "\n"
             payload.withCString { cstr in
                 _ = Darwin.write(cfd, cstr, strlen(cstr))

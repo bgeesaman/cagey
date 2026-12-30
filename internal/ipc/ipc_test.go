@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/bgeesaman/cagey/internal/approval"
+	"github.com/bgeesaman/cagey/internal/harness"
 	"github.com/bgeesaman/cagey/internal/paths"
 	"github.com/bgeesaman/cagey/internal/store"
 	"github.com/bgeesaman/cagey/internal/trust"
@@ -24,7 +25,13 @@ type stubController struct {
 
 func (c *stubController) ActiveListeners() []string          { return []string{"127.0.0.1:11111"} }
 func (c *stubController) BypassDefaultMinutes() int          { return c.bypassDefMn }
-func (c *stubController) TrustEngine() *trust.Engine         { return c.eng }
+func (c *stubController) HarnessCoverage() []harness.HarnessCoverage {
+	return []harness.HarnessCoverage{{Harness: "agy", Installed: true, Protected: true}}
+}
+func (c *stubController) ProtectHarness(harnessName string) error                 { return nil }
+func (c *stubController) SetHarnessIgnored(harnessName string, ignored bool) error { return nil }
+func (c *stubController) ReloadConfigIgnoredHarnesses()                           {}
+func (c *stubController) TrustEngine() *trust.Engine                              { return c.eng }
 func (c *stubController) ApprovalManager() *approval.Manager { return c.appr }
 func (c *stubController) Store() *store.Store                { return c.st }
 func (c *stubController) PrepareExec(ctx context.Context, req PrepareExecRequest) (PrepareExecResponse, error) {

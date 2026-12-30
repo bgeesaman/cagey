@@ -271,6 +271,8 @@ public struct PolicyRulePayload: Codable, Hashable, Sendable, Identifiable {
     public var match: RuleMatchPayload
     public var rationale: String?
     public var createdAt: String?
+    public var sourceToolCallId: String?
+    public var sourceSessionKey: String?
 
     public init(
         id: String,
@@ -278,7 +280,9 @@ public struct PolicyRulePayload: Codable, Hashable, Sendable, Identifiable {
         scope: RuleScopePayload,
         match: RuleMatchPayload,
         rationale: String? = nil,
-        createdAt: String? = nil
+        createdAt: String? = nil,
+        sourceToolCallId: String? = nil,
+        sourceSessionKey: String? = nil
     ) {
         self.id = id
         self.action = action
@@ -286,6 +290,8 @@ public struct PolicyRulePayload: Codable, Hashable, Sendable, Identifiable {
         self.match = match
         self.rationale = rationale
         self.createdAt = createdAt
+        self.sourceToolCallId = sourceToolCallId
+        self.sourceSessionKey = sourceSessionKey
     }
 }
 
@@ -309,13 +315,25 @@ public struct MountGrantModel: Codable, Hashable, Sendable, Identifiable {
     public var mode: String // "read-only" | "read-write"
     public var rationale: String?
     public var createdAt: String?
+    public var sourceToolCallId: String?
+    public var sourceSessionKey: String?
 
-    public init(id: String, path: String, mode: String, rationale: String? = nil, createdAt: String? = nil) {
+    public init(
+        id: String,
+        path: String,
+        mode: String,
+        rationale: String? = nil,
+        createdAt: String? = nil,
+        sourceToolCallId: String? = nil,
+        sourceSessionKey: String? = nil
+    ) {
         self.id = id
         self.path = path
         self.mode = mode
         self.rationale = rationale
         self.createdAt = createdAt
+        self.sourceToolCallId = sourceToolCallId
+        self.sourceSessionKey = sourceSessionKey
     }
 }
 
@@ -325,13 +343,25 @@ public struct LocalhostGrantModel: Codable, Hashable, Sendable, Identifiable {
     public var ports: [Int]?
     public var rationale: String?
     public var createdAt: String?
+    public var sourceToolCallId: String?
+    public var sourceSessionKey: String?
 
-    public init(id: String, mode: String, ports: [Int]? = nil, rationale: String? = nil, createdAt: String? = nil) {
+    public init(
+        id: String,
+        mode: String,
+        ports: [Int]? = nil,
+        rationale: String? = nil,
+        createdAt: String? = nil,
+        sourceToolCallId: String? = nil,
+        sourceSessionKey: String? = nil
+    ) {
         self.id = id
         self.mode = mode
         self.ports = ports
         self.rationale = rationale
         self.createdAt = createdAt
+        self.sourceToolCallId = sourceToolCallId
+        self.sourceSessionKey = sourceSessionKey
     }
 }
 
@@ -341,13 +371,25 @@ public struct SSHHostGrantModel: Codable, Hashable, Sendable, Identifiable {
     public var port: Int
     public var rationale: String?
     public var createdAt: String?
+    public var sourceToolCallId: String?
+    public var sourceSessionKey: String?
 
-    public init(id: String, host: String, port: Int, rationale: String? = nil, createdAt: String? = nil) {
+    public init(
+        id: String,
+        host: String,
+        port: Int,
+        rationale: String? = nil,
+        createdAt: String? = nil,
+        sourceToolCallId: String? = nil,
+        sourceSessionKey: String? = nil
+    ) {
         self.id = id
         self.host = host
         self.port = port
         self.rationale = rationale
         self.createdAt = createdAt
+        self.sourceToolCallId = sourceToolCallId
+        self.sourceSessionKey = sourceSessionKey
     }
 }
 
@@ -357,13 +399,25 @@ public struct DotenvFileGrantModel: Codable, Hashable, Sendable, Identifiable {
     public var mode: String // "direct-read" | "direct-read-write"
     public var rationale: String?
     public var createdAt: String?
+    public var sourceToolCallId: String?
+    public var sourceSessionKey: String?
 
-    public init(id: String = "", relPath: String, mode: String, rationale: String? = nil, createdAt: String? = nil) {
+    public init(
+        id: String = "",
+        relPath: String,
+        mode: String,
+        rationale: String? = nil,
+        createdAt: String? = nil,
+        sourceToolCallId: String? = nil,
+        sourceSessionKey: String? = nil
+    ) {
         self.id = id
         self.relPath = relPath
         self.mode = mode
         self.rationale = rationale
         self.createdAt = createdAt
+        self.sourceToolCallId = sourceToolCallId
+        self.sourceSessionKey = sourceSessionKey
     }
 }
 
@@ -382,12 +436,23 @@ public struct MCPToolGrantModel: Codable, Hashable, Sendable, Identifiable {
     public var entry: String
     public var rationale: String?
     public var createdAt: String?
+    public var sourceToolCallId: String?
+    public var sourceSessionKey: String?
 
-    public init(id: String, entry: String, rationale: String? = nil, createdAt: String? = nil) {
+    public init(
+        id: String,
+        entry: String,
+        rationale: String? = nil,
+        createdAt: String? = nil,
+        sourceToolCallId: String? = nil,
+        sourceSessionKey: String? = nil
+    ) {
         self.id = id
         self.entry = entry
         self.rationale = rationale
         self.createdAt = createdAt
+        self.sourceToolCallId = sourceToolCallId
+        self.sourceSessionKey = sourceSessionKey
     }
 }
 
@@ -400,6 +465,8 @@ public struct CredentialBindingModel: Codable, Hashable, Sendable, Identifiable 
     public var hosts: [String]?
     public var rationale: String?
     public var createdAt: String?
+    public var sourceToolCallId: String?
+    public var sourceSessionKey: String?
 
     public init(
         id: String = "",
@@ -409,7 +476,9 @@ public struct CredentialBindingModel: Codable, Hashable, Sendable, Identifiable 
         dotenvFile: String? = nil,
         hosts: [String]? = nil,
         rationale: String? = nil,
-        createdAt: String? = nil
+        createdAt: String? = nil,
+        sourceToolCallId: String? = nil,
+        sourceSessionKey: String? = nil
     ) {
         self.id = id
         self.provider = provider
@@ -419,6 +488,8 @@ public struct CredentialBindingModel: Codable, Hashable, Sendable, Identifiable 
         self.hosts = hosts
         self.rationale = rationale
         self.createdAt = createdAt
+        self.sourceToolCallId = sourceToolCallId
+        self.sourceSessionKey = sourceSessionKey
     }
 }
 
@@ -429,6 +500,8 @@ public struct HostCommandGrantModel: Codable, Hashable, Sendable, Identifiable {
     public var lifetime: String // "once" | "workspace"
     public var rationale: String?
     public var createdAt: String?
+    public var sourceToolCallId: String?
+    public var sourceSessionKey: String?
     public var consumed: Bool?
 
     public init(
@@ -438,6 +511,8 @@ public struct HostCommandGrantModel: Codable, Hashable, Sendable, Identifiable {
         lifetime: String,
         rationale: String? = nil,
         createdAt: String? = nil,
+        sourceToolCallId: String? = nil,
+        sourceSessionKey: String? = nil,
         consumed: Bool? = nil
     ) {
         self.id = id
@@ -446,6 +521,8 @@ public struct HostCommandGrantModel: Codable, Hashable, Sendable, Identifiable {
         self.lifetime = lifetime
         self.rationale = rationale
         self.createdAt = createdAt
+        self.sourceToolCallId = sourceToolCallId
+        self.sourceSessionKey = sourceSessionKey
         self.consumed = consumed
     }
 }
@@ -526,19 +603,25 @@ public struct CustomRulePayload: Codable, Hashable, Sendable {
     public var scope: RuleScopePayload
     public var match: RuleMatchPayload
     public var rationale: String?
+    public var sourceToolCallId: String?
+    public var sourceSessionKey: String?
 
     public init(
         id: String? = nil,
         action: String,
         scope: RuleScopePayload,
         match: RuleMatchPayload,
-        rationale: String? = nil
+        rationale: String? = nil,
+        sourceToolCallId: String? = nil,
+        sourceSessionKey: String? = nil
     ) {
         self.id = id
         self.action = action
         self.scope = scope
         self.match = match
         self.rationale = rationale
+        self.sourceToolCallId = sourceToolCallId
+        self.sourceSessionKey = sourceSessionKey
     }
 }
 
@@ -687,6 +770,42 @@ public struct HardwareTapEventModel: Codable, Hashable, Sendable, Identifiable {
     }
 }
 
+public struct HarnessCoverageModel: Codable, Hashable, Sendable, Identifiable {
+    public let harness: String
+    public let installed: Bool
+    public let protected: Bool
+    public let ignored: Bool?
+    public let binaryPath: String?
+    public let configDir: String?
+    public let detail: String?
+
+    public var id: String { harness }
+
+    public var isIgnored: Bool { ignored ?? false }
+
+    public var needsAttention: Bool {
+        installed && !protected && !isIgnored
+    }
+
+    public init(
+        harness: String,
+        installed: Bool,
+        protected: Bool,
+        ignored: Bool? = nil,
+        binaryPath: String? = nil,
+        configDir: String? = nil,
+        detail: String? = nil
+    ) {
+        self.harness = harness
+        self.installed = installed
+        self.protected = protected
+        self.ignored = ignored
+        self.binaryPath = binaryPath
+        self.configDir = configDir
+        self.detail = detail
+    }
+}
+
 // MARK: - ui.sock NDJSON IPC Envelopes
 
 public struct UIInboundMessage: Codable, Sendable {
@@ -696,6 +815,7 @@ public struct UIInboundMessage: Codable, Sendable {
     public let defaultProjectMode: String?
     public let bypassDefaultMinutes: Int?
     public let activeListeners: [String]?
+    public let harnesses: [HarnessCoverageModel]?
     public let pendingApproval: PendingApprovalModel?
     public let pendingProposalCount: Int?
     public let recentBlockedCount: Int?
@@ -778,6 +898,8 @@ public struct UIOutboundCommand: Codable, Sendable {
     public var type: String
     public var mode: String?
     public var bypassMinutes: Int?
+    public var harness: String?
+    public var ignored: Bool?
     public var requestId: String?
     public var action: String?
     public var rule: CustomRulePayload?
@@ -797,6 +919,8 @@ public struct UIOutboundCommand: Codable, Sendable {
         type: String,
         mode: String? = nil,
         bypassMinutes: Int? = nil,
+        harness: String? = nil,
+        ignored: Bool? = nil,
         requestId: String? = nil,
         action: String? = nil,
         rule: CustomRulePayload? = nil,
@@ -815,6 +939,8 @@ public struct UIOutboundCommand: Codable, Sendable {
         self.type = type
         self.mode = mode
         self.bypassMinutes = bypassMinutes
+        self.harness = harness
+        self.ignored = ignored
         self.requestId = requestId
         self.action = action
         self.rule = rule

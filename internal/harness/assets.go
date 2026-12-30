@@ -117,6 +117,63 @@ function runCageyJSON(args: string[], stdinObj?: unknown): { status: number; std
   };
 }
 
+let cachedSessionId = "";
+let cachedCwd = "";
+
+function extractIdFromSessionFile(fp: unknown): string {
+  if (typeof fp !== "string" || !fp.trim()) return "";
+  const base = fp.trim().split("/").pop() || "";
+  const noExt = base.replace(/\.jsonl$/i, "");
+  const idx = noExt.indexOf("_");
+  return idx >= 0 ? noExt.slice(idx + 1) : noExt;
+}
+
+function resolveSessionId(ctx: any, api?: any): string {
+  const cand =
+    ctx?.sessionId ||
+    ctx?.sessionManager?.getSessionId?.() ||
+    ctx?.sessionManager?.sessionId ||
+    api?.getSessionId?.() ||
+    extractIdFromSessionFile(ctx?.sessionManager?.getSessionFile?.()) ||
+    process.env.CAGEY_SESSION_ID ||
+    cachedSessionId ||
+    "default";
+  const resolved = String(cand);
+  if (resolved && resolved !== "default") {
+    cachedSessionId = resolved;
+  }
+  return resolved;
+}
+
+function rememberSessionContext(ctx: any, api?: any): void {
+  resolveSessionId(ctx, api);
+  if (typeof ctx?.cwd === "string" && ctx.cwd.trim()) {
+    cachedCwd = ctx.cwd.trim();
+  }
+}
+
+function resolveSessionTitle(ctx: any, api?: any): string {
+  const cand =
+    api?.getSessionName?.() ??
+    ctx?.sessionManager?.getSessionName?.() ??
+    ctx?.sessionManager?.sessionName ??
+    ctx?.sessionManager?.title ??
+    ctx?.getSessionName?.() ??
+    ctx?.sessionManager?.getHeader?.()?.title ??
+    ctx?.sessionManager?.getHeader?.()?.name ??
+    "";
+  return typeof cand === "string" ? cand.trim() : "";
+}
+
+function resolveModelName(ctx: any): string {
+  const m = ctx?.model ?? ctx?.sessionManager?.getModel?.();
+  if (typeof m === "string") return m.trim();
+  if (m && typeof m === "object") {
+    return String(m.name || m.id || "").trim();
+  }
+  return "";
+}
+
 function extractCtx(args: unknown[]): any {
   for (let i = args.length - 1; i >= 0; i--) {
     const cand = args[i] as any;
@@ -129,6 +186,7 @@ function extractCtx(args: unknown[]): any {
 
 export default function cageyExtension(api: any) {
   api.on("tool_call", async (event: any, ctx: any) => {
+    rememberSessionContext(ctx, api);
     const toolName = String(event?.toolName ?? event?.name ?? "");
     if (!toolName) return undefined;
     if (
@@ -142,13 +200,17 @@ export default function cageyExtension(api: any) {
     }
 
     const cwd = ctx?.cwd || process.cwd();
-    const sessionId = String(ctx?.sessionId || ctx?.sessionManager?.getSessionId?.() || process.env.CAGEY_SESSION_ID || "default");
+    const sessionId = resolveSessionId(ctx, api);
+    const sessionTitle = resolveSessionTitle(ctx, api);
+    const modelName = resolveModelName(ctx);
     const hasUI = Boolean(ctx?.hasUI && ctx?.ui?.confirm);
 
     const res = runCageyJSON(["hook", "--harness=" + HARNESS_NAME], {
       hookEventName: "PreToolUse",
       harness: HARNESS_NAME,
       sessionId,
+      sessionTitle,
+      modelName,
       cwd,
       hasUI,
       toolCallId: String(event?.toolCallId ?? event?.id ?? ""),
@@ -195,12 +257,15 @@ export default function cageyExtension(api: any) {
   });
 
   api.on("tool_result", async (event: any, ctx: any) => {
+    rememberSessionContext(ctx, api);
     const toolCallId = String(event?.toolCallId ?? event?.id ?? "");
     if (!toolCallId) return undefined;
     runCageyJSON(["hook", "--harness=" + HARNESS_NAME], {
       hookEventName: "PostToolUse",
       harness: HARNESS_NAME,
-      sessionId: String(ctx?.sessionId || "default"),
+      sessionId: resolveSessionId(ctx, api),
+      sessionTitle: resolveSessionTitle(ctx, api),
+      modelName: resolveModelName(ctx),
       cwd: ctx?.cwd || process.cwd(),
       toolCallId,
       toolName: String(event?.toolName ?? ""),
@@ -296,15 +361,17 @@ export default function cageyExtension(api: any) {
       parameters: spec.parameters,
       async execute(_id: string, params: Record<string, unknown>, ...rest: unknown[]) {
         const ctx = extractCtx(rest);
-        const cwd = ctx?.cwd || process.cwd();
-        const sessionId = String(ctx?.sessionId || "default");
+        rememberSessionContext(ctx, api);
+        const cwd = ctx?.cwd || cachedCwd || process.cwd();
+        const sessionId = resolveSessionId(ctx, api);
 
         const pre = runCageyJSON(["mcp-commit", "--prescreen-only", "--harness=" + HARNESS_NAME, "--workspace=" + cwd, "--tool=" + spec.name], params);
         if (pre.status !== 0) {
           return { content: [{ type: "text", text: pre.stdout || pre.stderr || "Rejected by cagey pre-screener." }], isError: true };
         }
 
-        const commitArgs = ["mcp-commit", "--harness=" + HARNESS_NAME, "--session=" + sessionId, "--workspace=" + cwd, "--tool=" + spec.name];
+        const tcId = String(_id || "");
+        const commitArgs = ["mcp-commit", "--harness=" + HARNESS_NAME, "--session=" + sessionId, "--tool-call-id=" + tcId, "--workspace=" + cwd, "--tool=" + spec.name];
         const commit = runCageyJSON(commitArgs, params);
         return { content: [{ type: "text", text: commit.stdout || commit.stderr || "{}" }], isError: commit.status !== 0 };
       },

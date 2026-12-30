@@ -314,6 +314,25 @@ WHERE conversation_id = ?
 	return err
 }
 
+// UpdateExistingSessionByKey updates title, auto_summary, parent_conversation_id, and model_name
+// on an existing session row by session_key (used by omp/pi JSONL sync and PostToolUse title updates).
+func (s *Store) UpdateExistingSessionByKey(ctx context.Context, sessionKey, title, autoSummary, parentConvID, modelName string) error {
+	if strings.TrimSpace(sessionKey) == "" {
+		return nil
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	_, err := s.db.ExecContext(ctx, `
+UPDATE sessions
+SET title = CASE WHEN ? != '' THEN ? ELSE title END,
+    auto_summary = CASE WHEN ? != '' THEN ? ELSE auto_summary END,
+    parent_conversation_id = CASE WHEN ? != '' THEN ? ELSE parent_conversation_id END,
+    model_name = CASE WHEN ? != '' THEN ? ELSE model_name END,
+    title_synced_at = ?
+WHERE session_key = ?
+`, title, title, autoSummary, autoSummary, parentConvID, parentConvID, modelName, modelName, now, sessionKey)
+	return err
+}
+
 func (s *Store) SetSessionCustomLabel(ctx context.Context, keyOrConvID, label string) (int64, error) {
 	res, err := s.db.ExecContext(ctx, `
 UPDATE sessions
@@ -511,6 +530,7 @@ type ToolCallRecord struct {
 	SessionKey        string `json:"sessionKey"`
 	Harness           string `json:"harness"`
 	ConversationID    string `json:"conversationId,omitempty"`
+	SessionTitle      string `json:"sessionTitle,omitempty"`
 	WorkspacePath     string `json:"workspacePath,omitempty"`
 	Cwd               string `json:"cwd,omitempty"`
 	StepIdx           *int   `json:"stepIdx,omitempty"`
@@ -553,6 +573,7 @@ func (s *Store) InsertToolCallPre(ctx context.Context, tc ToolCallRecord) error 
 		SessionKey:     tc.SessionKey,
 		Harness:        tc.Harness,
 		ConversationID: tc.ConversationID,
+		Title:          tc.SessionTitle,
 		WorkspacePath:  tc.WorkspacePath,
 		ModelName:      tc.ModelName,
 	}); err != nil {

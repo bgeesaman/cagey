@@ -13,14 +13,16 @@ Most subcommands accept `--json` when you want machine-readable output for scrip
 ```sh
 cagey init [--harness agy,claude,codex,omp,pi] [--skip-keychain] [--no-daemon] [--binary <path>] [--json]
 cagey uninstall [--harness agy,claude,codex,omp,pi] [--skip-keychain]
-cagey daemon [--no-ui] [--config <path>]
+cagey daemon [start|stop|restart|status] [--no-ui] [--config <path>]
 cagey status [--json]
+cagey version [--json]
 ```
 
 - **`cagey init`**: Initializes `~/.config/cagey`, trusts the local Root CA in your macOS Login Keychain, starts `cagey daemon` (and `cagey-ui`), and configures detected agent CLIs. Pass `--harness` to target specific agents.
 - **`cagey uninstall`**: Removes `cagey` hooks/extensions from your agent CLIs, restores `.cagey.bak` config backups, and untrusts the local Root CA from your Login Keychain.
-- **`cagey daemon`**: Runs the background proxy and IPC supervisor in the foreground (normally managed for you by `brew services start cagey` or `cagey init`). Pass `--no-ui` to run headless without launching `cagey-ui`.
-- **`cagey status`**: Prints the daemon PID, active proxy mode, listener address, and active session/rule counts.
+- **`cagey daemon`**: Manages the background proxy and `cagey-ui` supervisor (`start`, `stop`, `restart`, `status`), or runs in the foreground when invoked with no subcommand (used by `brew services start cagey`). Pass `--no-ui` to run headless without launching `cagey-ui`.
+- **`cagey status`**: Prints the daemon PID, active proxy mode, listener address, installed agent protection coverage, and active rule counts.
+- **`cagey version`**: Prints the installed `cagey` version (`--version` and `-v` are also supported).
 
 ## Proxy Modes
 

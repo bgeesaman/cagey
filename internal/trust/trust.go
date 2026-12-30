@@ -136,12 +136,14 @@ type RuleMatch struct {
 }
 
 type Rule struct {
-	ID        string    `yaml:"id" json:"id"`
-	Action    Action    `yaml:"action" json:"action"`
-	Scope     RuleScope `yaml:"scope,omitempty" json:"scope"`
-	Match     RuleMatch `yaml:"match" json:"match"`
-	Rationale string    `yaml:"rationale,omitempty" json:"rationale,omitempty"`
-	CreatedAt string    `yaml:"created_at,omitempty" json:"createdAt,omitempty"`
+	ID               string    `yaml:"id" json:"id"`
+	Action           Action    `yaml:"action" json:"action"`
+	Scope            RuleScope `yaml:"scope,omitempty" json:"scope"`
+	Match            RuleMatch `yaml:"match" json:"match"`
+	Rationale        string    `yaml:"rationale,omitempty" json:"rationale,omitempty"`
+	CreatedAt        string    `yaml:"created_at,omitempty" json:"createdAt,omitempty"`
+	SourceToolCallID string    `yaml:"source_tool_call_id,omitempty" json:"sourceToolCallId,omitempty"`
+	SourceSessionKey string    `yaml:"source_session_key,omitempty" json:"sourceSessionKey,omitempty"`
 
 	compiledPathRe *regexp.Regexp
 	pathIncludesQ  bool
@@ -158,35 +160,43 @@ type RulesFile struct {
 }
 
 type MountGrant struct {
-	ID        string `yaml:"id" json:"id"`
-	Path      string `yaml:"path" json:"path"`
-	Mode      string `yaml:"mode" json:"mode"` // "read-only" | "read-write"
-	Rationale string `yaml:"rationale,omitempty" json:"rationale,omitempty"`
-	CreatedAt string `yaml:"created_at,omitempty" json:"createdAt,omitempty"`
+	ID               string `yaml:"id" json:"id"`
+	Path             string `yaml:"path" json:"path"`
+	Mode             string `yaml:"mode" json:"mode"` // "read-only" | "read-write"
+	Rationale        string `yaml:"rationale,omitempty" json:"rationale,omitempty"`
+	CreatedAt        string `yaml:"created_at,omitempty" json:"createdAt,omitempty"`
+	SourceToolCallID string `yaml:"source_tool_call_id,omitempty" json:"sourceToolCallId,omitempty"`
+	SourceSessionKey string `yaml:"source_session_key,omitempty" json:"sourceSessionKey,omitempty"`
 }
 
 type LocalhostGrant struct {
-	ID        string `yaml:"id" json:"id"`
-	Mode      string `yaml:"mode" json:"mode"` // "ephemeral-test" | "ports"
-	Ports     []int  `yaml:"ports,omitempty" json:"ports,omitempty"`
-	Rationale string `yaml:"rationale,omitempty" json:"rationale,omitempty"`
-	CreatedAt string `yaml:"created_at,omitempty" json:"createdAt,omitempty"`
+	ID               string `yaml:"id" json:"id"`
+	Mode             string `yaml:"mode" json:"mode"` // "ephemeral-test" | "ports"
+	Ports            []int  `yaml:"ports,omitempty" json:"ports,omitempty"`
+	Rationale        string `yaml:"rationale,omitempty" json:"rationale,omitempty"`
+	CreatedAt        string `yaml:"created_at,omitempty" json:"createdAt,omitempty"`
+	SourceToolCallID string `yaml:"source_tool_call_id,omitempty" json:"sourceToolCallId,omitempty"`
+	SourceSessionKey string `yaml:"source_session_key,omitempty" json:"sourceSessionKey,omitempty"`
 }
 
 type SSHHostGrant struct {
-	ID        string `yaml:"id" json:"id"`
-	Host      string `yaml:"host" json:"host"`
-	Port      int    `yaml:"port" json:"port"`
-	Rationale string `yaml:"rationale,omitempty" json:"rationale,omitempty"`
-	CreatedAt string `yaml:"created_at,omitempty" json:"createdAt,omitempty"`
+	ID               string `yaml:"id" json:"id"`
+	Host             string `yaml:"host" json:"host"`
+	Port             int    `yaml:"port" json:"port"`
+	Rationale        string `yaml:"rationale,omitempty" json:"rationale,omitempty"`
+	CreatedAt        string `yaml:"created_at,omitempty" json:"createdAt,omitempty"`
+	SourceToolCallID string `yaml:"source_tool_call_id,omitempty" json:"sourceToolCallId,omitempty"`
+	SourceSessionKey string `yaml:"source_session_key,omitempty" json:"sourceSessionKey,omitempty"`
 }
 
 type DotenvFileGrant struct {
-	ID        string `yaml:"id" json:"id"`
-	RelPath   string `yaml:"rel_path" json:"relPath"`
-	Mode      string `yaml:"mode" json:"mode"` // "direct-read" | "direct-read-write"
-	Rationale string `yaml:"rationale,omitempty" json:"rationale,omitempty"`
-	CreatedAt string `yaml:"created_at,omitempty" json:"createdAt,omitempty"`
+	ID               string `yaml:"id" json:"id"`
+	RelPath          string `yaml:"rel_path" json:"relPath"`
+	Mode             string `yaml:"mode" json:"mode"` // "direct-read" | "direct-read-write"
+	Rationale        string `yaml:"rationale,omitempty" json:"rationale,omitempty"`
+	CreatedAt        string `yaml:"created_at,omitempty" json:"createdAt,omitempty"`
+	SourceToolCallID string `yaml:"source_tool_call_id,omitempty" json:"sourceToolCallId,omitempty"`
+	SourceSessionKey string `yaml:"source_session_key,omitempty" json:"sourceSessionKey,omitempty"`
 }
 
 type DotenvPolicy struct {
@@ -195,31 +205,37 @@ type DotenvPolicy struct {
 }
 
 type MCPToolGrant struct {
-	ID        string `yaml:"id" json:"id"`
-	Entry     string `yaml:"entry" json:"entry"` // "server:tool" or "server:*"
-	Rationale string `yaml:"rationale,omitempty" json:"rationale,omitempty"`
-	CreatedAt string `yaml:"created_at,omitempty" json:"createdAt,omitempty"`
+	ID               string `yaml:"id" json:"id"`
+	Entry            string `yaml:"entry" json:"entry"` // "server:tool" or "server:*"
+	Rationale        string `yaml:"rationale,omitempty" json:"rationale,omitempty"`
+	CreatedAt        string `yaml:"created_at,omitempty" json:"createdAt,omitempty"`
+	SourceToolCallID string `yaml:"source_tool_call_id,omitempty" json:"sourceToolCallId,omitempty"`
+	SourceSessionKey string `yaml:"source_session_key,omitempty" json:"sourceSessionKey,omitempty"`
 }
 
 type CredentialBinding struct {
-	ID         string   `yaml:"id" json:"id"`
-	Provider   string   `yaml:"provider" json:"provider"` // gcloud | aws | gh | dotenv | command | ssh
-	Profile    string   `yaml:"profile" json:"profile"`
-	EnvVar     string   `yaml:"env_var,omitempty" json:"envVar,omitempty"`
-	DotenvFile string   `yaml:"dotenv_file,omitempty" json:"dotenvFile,omitempty"`
-	Hosts      []string `yaml:"hosts,omitempty" json:"hosts"`
-	Rationale  string   `yaml:"rationale,omitempty" json:"rationale,omitempty"`
-	CreatedAt  string   `yaml:"created_at,omitempty" json:"createdAt,omitempty"`
+	ID               string   `yaml:"id" json:"id"`
+	Provider         string   `yaml:"provider" json:"provider"` // gcloud | aws | gh | dotenv | command | ssh
+	Profile          string   `yaml:"profile" json:"profile"`
+	EnvVar           string   `yaml:"env_var,omitempty" json:"envVar,omitempty"`
+	DotenvFile       string   `yaml:"dotenv_file,omitempty" json:"dotenvFile,omitempty"`
+	Hosts            []string `yaml:"hosts,omitempty" json:"hosts"`
+	Rationale        string   `yaml:"rationale,omitempty" json:"rationale,omitempty"`
+	CreatedAt        string   `yaml:"created_at,omitempty" json:"createdAt,omitempty"`
+	SourceToolCallID string   `yaml:"source_tool_call_id,omitempty" json:"sourceToolCallId,omitempty"`
+	SourceSessionKey string   `yaml:"source_session_key,omitempty" json:"sourceSessionKey,omitempty"`
 }
 
 type HostCommandGrant struct {
-	ID         string   `yaml:"id" json:"id"`
-	ArgvPrefix []string `yaml:"argv_prefix" json:"argvPrefix"`
-	Cwd        string   `yaml:"cwd,omitempty" json:"cwd,omitempty"`
-	Lifetime   string   `yaml:"lifetime" json:"lifetime"` // "once" | "workspace"
-	Rationale  string   `yaml:"rationale,omitempty" json:"rationale,omitempty"`
-	CreatedAt  string   `yaml:"created_at,omitempty" json:"createdAt,omitempty"`
-	Consumed   bool     `yaml:"-" json:"consumed,omitempty"`
+	ID               string   `yaml:"id" json:"id"`
+	ArgvPrefix       []string `yaml:"argv_prefix" json:"argvPrefix"`
+	Cwd              string   `yaml:"cwd,omitempty" json:"cwd,omitempty"`
+	Lifetime         string   `yaml:"lifetime" json:"lifetime"` // "once" | "workspace"
+	Rationale        string   `yaml:"rationale,omitempty" json:"rationale,omitempty"`
+	CreatedAt        string   `yaml:"created_at,omitempty" json:"createdAt,omitempty"`
+	SourceToolCallID string   `yaml:"source_tool_call_id,omitempty" json:"sourceToolCallId,omitempty"`
+	SourceSessionKey string   `yaml:"source_session_key,omitempty" json:"sourceSessionKey,omitempty"`
+	Consumed         bool     `yaml:"-" json:"consumed,omitempty"`
 }
 
 // ProjectProfile represents private/projects/<slug>-<sha256_8>.yaml across all 6 trust categories.
@@ -1719,6 +1735,12 @@ func (e *Engine) AddProjectCredentialBinding(workspacePath string, b CredentialB
 			if strings.TrimSpace(b.Rationale) != "" {
 				ex.Rationale = strings.TrimSpace(b.Rationale)
 			}
+			if strings.TrimSpace(b.SourceToolCallID) != "" {
+				ex.SourceToolCallID = strings.TrimSpace(b.SourceToolCallID)
+			}
+			if strings.TrimSpace(b.SourceSessionKey) != "" {
+				ex.SourceSessionKey = strings.TrimSpace(b.SourceSessionKey)
+			}
 			b = *ex
 			b.Hosts = append([]string(nil), ex.Hosts...)
 			merged = true
@@ -1760,6 +1782,12 @@ func (e *Engine) AddEphemeralCredentialBinding(workspacePath string, b Credentia
 			}
 			if strings.TrimSpace(b.Rationale) != "" {
 				ex.Rationale = strings.TrimSpace(b.Rationale)
+			}
+			if strings.TrimSpace(b.SourceToolCallID) != "" {
+				ex.SourceToolCallID = strings.TrimSpace(b.SourceToolCallID)
+			}
+			if strings.TrimSpace(b.SourceSessionKey) != "" {
+				ex.SourceSessionKey = strings.TrimSpace(b.SourceSessionKey)
 			}
 			b = *ex
 			b.Hosts = append([]string(nil), ex.Hosts...)
@@ -2004,6 +2032,156 @@ func hasArgvPrefix(argv, prefix []string) bool {
 	return true
 }
 
+// SetGrantProvenance attaches originating tool-call and session provenance to an existing project or ephemeral grant.
+func (e *Engine) SetGrantProvenance(workspacePath, grantID, toolCallID, sessionKey string) {
+	grantID = strings.TrimSpace(grantID)
+	toolCallID = strings.TrimSpace(toolCallID)
+	sessionKey = strings.TrimSpace(sessionKey)
+	if grantID == "" || (toolCallID == "" && sessionKey == "") {
+		return
+	}
+	filePath, wsID, _ := e.layout.ProjectFilePath(workspacePath)
+
+	e.mu.Lock()
+	updatedPersistent := false
+	for i := range e.ephemeralRules {
+		if e.ephemeralRules[i].ID == grantID {
+			if toolCallID != "" {
+				e.ephemeralRules[i].SourceToolCallID = toolCallID
+			}
+			if sessionKey != "" {
+				e.ephemeralRules[i].SourceSessionKey = sessionKey
+			}
+			e.mu.Unlock()
+			e.notifyChange()
+			return
+		}
+	}
+	for i := range e.ephemeralMounts[wsID] {
+		if e.ephemeralMounts[wsID][i].ID == grantID {
+			if toolCallID != "" {
+				e.ephemeralMounts[wsID][i].SourceToolCallID = toolCallID
+			}
+			if sessionKey != "" {
+				e.ephemeralMounts[wsID][i].SourceSessionKey = sessionKey
+			}
+			e.mu.Unlock()
+			e.notifyChange()
+			return
+		}
+	}
+	if lh := e.ephemeralLocalhost[wsID]; lh != nil && lh.ID == grantID {
+		if toolCallID != "" {
+			lh.SourceToolCallID = toolCallID
+		}
+		if sessionKey != "" {
+			lh.SourceSessionKey = sessionKey
+		}
+		e.mu.Unlock()
+		e.notifyChange()
+		return
+	}
+	for i := range e.ephemeralMCPTools[wsID] {
+		if e.ephemeralMCPTools[wsID][i].ID == grantID {
+			if toolCallID != "" {
+				e.ephemeralMCPTools[wsID][i].SourceToolCallID = toolCallID
+			}
+			if sessionKey != "" {
+				e.ephemeralMCPTools[wsID][i].SourceSessionKey = sessionKey
+			}
+			e.mu.Unlock()
+			e.notifyChange()
+			return
+		}
+	}
+	for i := range e.ephemeralHostCmds[wsID] {
+		if e.ephemeralHostCmds[wsID][i].ID == grantID {
+			if toolCallID != "" {
+				e.ephemeralHostCmds[wsID][i].SourceToolCallID = toolCallID
+			}
+			if sessionKey != "" {
+				e.ephemeralHostCmds[wsID][i].SourceSessionKey = sessionKey
+			}
+			e.mu.Unlock()
+			e.notifyChange()
+			return
+		}
+	}
+	if prof := e.projects[wsID]; prof != nil {
+		for i := range prof.FilesystemMounts {
+			if prof.FilesystemMounts[i].ID == grantID {
+				if toolCallID != "" {
+					prof.FilesystemMounts[i].SourceToolCallID = toolCallID
+				}
+				if sessionKey != "" {
+					prof.FilesystemMounts[i].SourceSessionKey = sessionKey
+				}
+				updatedPersistent = true
+			}
+		}
+		if prof.Localhost != nil && prof.Localhost.ID == grantID {
+			if toolCallID != "" {
+				prof.Localhost.SourceToolCallID = toolCallID
+			}
+			if sessionKey != "" {
+				prof.Localhost.SourceSessionKey = sessionKey
+			}
+			updatedPersistent = true
+		}
+		for i := range prof.DotenvPolicy.DirectFiles {
+			if prof.DotenvPolicy.DirectFiles[i].ID == grantID {
+				if toolCallID != "" {
+					prof.DotenvPolicy.DirectFiles[i].SourceToolCallID = toolCallID
+				}
+				if sessionKey != "" {
+					prof.DotenvPolicy.DirectFiles[i].SourceSessionKey = sessionKey
+				}
+				updatedPersistent = true
+			}
+		}
+		for i := range prof.AllowedMCPTools {
+			if prof.AllowedMCPTools[i].ID == grantID {
+				if toolCallID != "" {
+					prof.AllowedMCPTools[i].SourceToolCallID = toolCallID
+				}
+				if sessionKey != "" {
+					prof.AllowedMCPTools[i].SourceSessionKey = sessionKey
+				}
+				updatedPersistent = true
+			}
+		}
+		for i := range prof.SSHHosts {
+			if prof.SSHHosts[i].ID == grantID {
+				if toolCallID != "" {
+					prof.SSHHosts[i].SourceToolCallID = toolCallID
+				}
+				if sessionKey != "" {
+					prof.SSHHosts[i].SourceSessionKey = sessionKey
+				}
+				updatedPersistent = true
+			}
+		}
+		for i := range prof.HostCommands {
+			if prof.HostCommands[i].ID == grantID {
+				if toolCallID != "" {
+					prof.HostCommands[i].SourceToolCallID = toolCallID
+				}
+				if sessionKey != "" {
+					prof.HostCommands[i].SourceSessionKey = sessionKey
+				}
+				updatedPersistent = true
+			}
+		}
+		if updatedPersistent {
+			_ = e.saveProjectLocked(prof, filePath)
+		}
+	}
+	e.mu.Unlock()
+	if updatedPersistent {
+		e.notifyChange()
+	}
+}
+
 // RevokeProjectGrant removes any grant matching grantID across all 6 project trust categories.
 func (e *Engine) RevokeProjectGrant(workspacePath, grantID string) (string, error) {
 	grantID = strings.TrimSpace(grantID)
@@ -2013,6 +2191,54 @@ func (e *Engine) RevokeProjectGrant(workspacePath, grantID string) (string, erro
 	filePath, wsID, canon := e.layout.ProjectFilePath(workspacePath)
 
 	e.mu.Lock()
+	for i, r := range e.ephemeralRules {
+		if !r.consumed && r.ID == grantID {
+			e.ephemeralRules = append(e.ephemeralRules[:i], e.ephemeralRules[i+1:]...)
+			e.mu.Unlock()
+			e.notifyChange()
+			return "network_rule", nil
+		}
+	}
+	if eph := e.ephemeralMounts[wsID]; len(eph) > 0 {
+		for i, m := range eph {
+			if m.ID == grantID {
+				e.ephemeralMounts[wsID] = append(eph[:i], eph[i+1:]...)
+				e.mu.Unlock()
+				e.notifyChange()
+				e.notifyProjectChange(canon)
+				return "filesystem_mount", nil
+			}
+		}
+	}
+	if lh := e.ephemeralLocalhost[wsID]; lh != nil && (lh.ID == grantID || grantID == "localhost") {
+		delete(e.ephemeralLocalhost, wsID)
+		e.mu.Unlock()
+		e.notifyChange()
+		e.notifyProjectChange(canon)
+		return "localhost", nil
+	}
+	if eph := e.ephemeralMCPTools[wsID]; len(eph) > 0 {
+		for i, m := range eph {
+			if m.ID == grantID {
+				e.ephemeralMCPTools[wsID] = append(eph[:i], eph[i+1:]...)
+				e.mu.Unlock()
+				e.notifyChange()
+				e.notifyProjectChange(canon)
+				return "mcp_tool", nil
+			}
+		}
+	}
+	if eph := e.ephemeralCreds[wsID]; len(eph) > 0 {
+		for i, c := range eph {
+			if c.ID == grantID {
+				e.ephemeralCreds[wsID] = append(eph[:i], eph[i+1:]...)
+				e.mu.Unlock()
+				e.notifyChange()
+				e.notifyProjectChange(canon)
+				return "credential_binding", nil
+			}
+		}
+	}
 	if eph := e.ephemeralHostCmds[wsID]; len(eph) > 0 {
 		for i, hc := range eph {
 			if hc.ID == grantID {
@@ -2122,6 +2348,16 @@ func (e *Engine) ResetProject(workspacePath string) error {
 	delete(e.ephemeralMCPTools, wsID)
 	delete(e.ephemeralMounts, wsID)
 	delete(e.ephemeralLocalhost, wsID)
+	if canon != "" {
+		kept := e.ephemeralRules[:0]
+		for _, r := range e.ephemeralRules {
+			if r.normWorkspace != "" && (r.normWorkspace == canon || strings.HasPrefix(r.normWorkspace, canon+string(filepath.Separator))) {
+				continue
+			}
+			kept = append(kept, r)
+		}
+		e.ephemeralRules = kept
+	}
 	err := os.Remove(filePath)
 	if err != nil && !os.IsNotExist(err) {
 		e.mu.Unlock()
@@ -2153,6 +2389,9 @@ func (e *Engine) AddEphemeralRule(r Rule) (Rule, error) {
 	if r.ID == "" {
 		seq := e.seqCounter.Add(1)
 		r.ID = fmt.Sprintf("eph-%s-%d", r.Scope.Type, seq)
+	}
+	if r.CreatedAt == "" {
+		r.CreatedAt = time.Now().UTC().Format(time.RFC3339Nano)
 	}
 	if err := ValidateAndCompile(&r, true); err != nil {
 		return Rule{}, err
@@ -2194,6 +2433,9 @@ func (e *Engine) AddPersistentRule(r Rule) (Rule, error) {
 	}
 	if r.ID == "" {
 		r.ID = e.nextID("rule")
+	}
+	if r.CreatedAt == "" {
+		r.CreatedAt = time.Now().UTC().Format(time.RFC3339Nano)
 	}
 	if err := ValidateAndCompile(&r, false); err != nil {
 		return Rule{}, err

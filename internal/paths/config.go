@@ -30,6 +30,7 @@ type Config struct {
 	Port               int            `yaml:"port,omitempty" json:"port,omitempty"`
 	Address            string         `yaml:"address" json:"address"`
 	DefaultProjectMode string         `yaml:"default_project_mode" json:"default_project_mode"`
+	IgnoredHarnesses   []string       `yaml:"ignored_harnesses,omitempty" json:"ignored_harnesses,omitempty"`
 	Bypass             BypassConfig   `yaml:"bypass" json:"bypass"`
 	Approval           ApprovalConfig `yaml:"approval" json:"approval"`
 	Logging            LoggingConfig  `yaml:"logging" json:"logging"`
@@ -121,6 +122,18 @@ func (c *Config) Normalize() {
 	if envCA := strings.TrimSpace(os.Getenv("CAGEY_UPSTREAM_CA_FILE")); envCA != "" && c.UpstreamCAFile == "" {
 		c.UpstreamCAFile = envCA
 	}
+	if len(c.IgnoredHarnesses) > 0 {
+		seen := make(map[string]bool, len(c.IgnoredHarnesses))
+		clean := make([]string, 0, len(c.IgnoredHarnesses))
+		for _, h := range c.IgnoredHarnesses {
+			nh := strings.ToLower(strings.TrimSpace(h))
+			if nh != "" && !seen[nh] {
+				seen[nh] = true
+				clean = append(clean, nh)
+			}
+		}
+		c.IgnoredHarnesses = clean
+	}
 }
 
 const defaultConfigYAML = `port: 11111
@@ -182,4 +195,14 @@ func LoadConfig(path string) (Config, error) {
 	}
 	parsed.Normalize()
 	return parsed, nil
+}
+
+// SaveConfig atomically persists cfg to path with 0600 permissions.
+func SaveConfig(path string, cfg Config) error {
+	cfg.Normalize()
+	raw, err := yaml.Marshal(cfg)
+	if err != nil {
+		return fmt.Errorf("marshal config: %w", err)
+	}
+	return WritePrivateFile(path, raw)
 }

@@ -34,6 +34,7 @@ type normalizedHookInput struct {
 	Harness        string
 	IsPost         bool
 	SessionID      string
+	SessionTitle   string
 	WorkspacePaths []string
 	ArtifactDir    string
 	Cwd            string
@@ -126,6 +127,7 @@ func Execute(r io.Reader, w io.Writer, opts Options) error {
 		SessionKey:        sessionKey,
 		Harness:           in.Harness,
 		ConversationID:    in.SessionID,
+		SessionTitle:      capUTF8(in.SessionTitle, 256),
 		WorkspacePath:     primaryWS,
 		Cwd:               paths.RealPathClean(in.Cwd),
 		StepIdx:           in.StepIdx,
@@ -178,6 +180,7 @@ func parseHookEnvelope(raw []byte, defaultHarness string) (normalizedHookInput, 
 	}
 
 	out.SessionID = strings.TrimSpace(extractString(m, "conversationId", "session_id", "sessionId"))
+	out.SessionTitle = strings.TrimSpace(extractString(m, "sessionTitle", "session_title", "title"))
 	out.Cwd = extractString(m, "cwd", "Cwd")
 	out.ArtifactDir = extractString(m, "artifactDirectoryPath")
 	out.ModelName = extractString(m, "modelName", "model")
@@ -863,9 +866,11 @@ func handlePostToolUse(layout *paths.Layout, in normalizedHookInput) {
 	resp, err := ipc.CallAdmin(ctx, layout.AdminSockPath, ipc.AdminRequest{
 		Type: "hook_post_tool",
 		HookPost: &ipc.HookPostEvent{
-			ToolCallID: in.ToolCallID,
-			EndedAt:    now.Format(time.RFC3339Nano),
-			ErrorText:  in.ErrorText,
+			ToolCallID:   in.ToolCallID,
+			SessionKey:   computeHookSessionKey(in.Harness, in.SessionID, resolvePrimaryWorkspace(in)),
+			SessionTitle: capUTF8(in.SessionTitle, 256),
+			EndedAt:      now.Format(time.RFC3339Nano),
+			ErrorText:    in.ErrorText,
 		},
 	})
 	if err == nil && resp.OK {

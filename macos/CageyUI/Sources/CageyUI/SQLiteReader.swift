@@ -527,6 +527,177 @@ public final class SQLiteReader: Sendable {
         } ?? []
     }
 
+    public func fetchToolCallByID(_ toolCallId: String) -> ToolCallRow? {
+        let tid = toolCallId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !tid.isEmpty else { return nil }
+        return withReadOnlyDB { db in
+            let sql = """
+            SELECT tool_call_id, session_key, harness, conversation_id, workspace_path, cwd,
+                   step_idx, model_name, user_prompt_preview, started_at, ended_at, duration_ms,
+                   tool_name, host_exec, bypass_stripped, target_summary, args_json, hook_decision, hook_reason,
+                   status, error_text
+            FROM tool_calls
+            WHERE tool_call_id = ?
+            LIMIT 1;
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let st = stmt else {
+                return nil
+            }
+            defer { sqlite3_finalize(st) }
+            bindText(st, 1, tid)
+            if sqlite3_step(st) == SQLITE_ROW {
+                return scanToolCall(st)
+            }
+            return nil
+        } ?? nil
+    }
+
+    public func fetchRequestsForRule(ruleId: String, limit: Int = 10) -> (recent: [RequestRow], earliestToolCallId: String?) {
+        let rid = ruleId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rid.isEmpty else { return ([], nil) }
+        return withReadOnlyDB { db in
+            let sql = """
+            SELECT id, timestamp, session_key, tool_call_id, harness, conversation_id, workspace_path,
+                   pid, ppid, exe_path, argv_json, cwd,
+                   scheme, method, host, port, path,
+                   req_headers_json, req_body, req_size_bytes, req_body_truncated, req_body_omitted,
+                   credential_hashes, credential_binding, decision, decision_source, matched_rule_id, status_code,
+                   resp_headers_json, resp_body, resp_size_bytes, resp_body_truncated, resp_body_omitted,
+                   duration_ms, error_text
+            FROM requests
+            WHERE matched_rule_id = ?
+            ORDER BY id DESC
+            LIMIT ?;
+            """
+            var stmt: OpaquePointer?
+            var recent: [RequestRow] = []
+            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let st = stmt {
+                bindText(st, 1, rid)
+                sqlite3_bind_int(st, 2, Int32(limit))
+                while sqlite3_step(st) == SQLITE_ROW {
+                    recent.append(scanRequest(st))
+                }
+                sqlite3_finalize(st)
+            }
+
+            var earliestTC: String? = nil
+            let firstSQL = """
+            SELECT tool_call_id FROM requests
+            WHERE matched_rule_id = ? AND tool_call_id IS NOT NULL AND tool_call_id != ''
+            ORDER BY id ASC LIMIT 1;
+            """
+            var stFirst: OpaquePointer?
+            if sqlite3_prepare_v2(db, firstSQL, -1, &stFirst, nil) == SQLITE_OK, let sf = stFirst {
+                bindText(sf, 1, rid)
+                if sqlite3_step(sf) == SQLITE_ROW {
+                    earliestTC = colString(sf, 0)
+                }
+                sqlite3_finalize(sf)
+            }
+            return (recent, earliestTC)
+        } ?? ([], nil)
+    }
+
+    public func fetchRequestsForCredentialBinding(bindingLabel: String, limit: Int = 10) -> [RequestRow] {
+        let lbl = bindingLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !lbl.isEmpty else { return [] }
+        return withReadOnlyDB { db in
+            let sql = """
+            SELECT id, timestamp, session_key, tool_call_id, harness, conversation_id, workspace_path,
+                   pid, ppid, exe_path, argv_json, cwd,
+                   scheme, method, host, port, path,
+                   req_headers_json, req_body, req_size_bytes, req_body_truncated, req_body_omitted,
+                   credential_hashes, credential_binding, decision, decision_source, matched_rule_id, status_code,
+                   resp_headers_json, resp_body, resp_size_bytes, resp_body_truncated, resp_body_omitted,
+                   duration_ms, error_text
+            FROM requests
+            WHERE credential_binding = ?
+            ORDER BY id DESC
+            LIMIT ?;
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let st = stmt else {
+                return []
+            }
+            defer { sqlite3_finalize(st) }
+            bindText(st, 1, lbl)
+            sqlite3_bind_int(st, 2, Int32(limit))
+            var rows: [RequestRow] = []
+            while sqlite3_step(st) == SQLITE_ROW {
+                rows.append(scanRequest(st))
+            }
+            return rows
+        } ?? []
+    }
+
+    /// Best-effort SQLite lookup to locate the originating `request_*` tool call for grants created before explicit `sourceToolCallId` tracking.
+    public func findOriginatingRequestToolCall(
+        workspacePath: String,
+        sessionKey: String?,
+        toolKeywords: [String],
+        targetNeedle: String?
+    ) -> ToolCallRow? {
+        guard !toolKeywords.isEmpty else { return nil }
+        let ws = (workspacePath as NSString).standardizingPath
+        let needle = (targetNeedle ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        return withReadOnlyDB { db in
+            var toolOrs: [String] = []
+            var binds: [String] = []
+            for kw in toolKeywords {
+                let low = kw.lowercased()
+                toolOrs.append("(LOWER(tool_name) LIKE ? OR (LOWER(tool_name) = 'call_mcp_tool' AND LOWER(COALESCE(args_json, '')) LIKE ?))")
+                let pat = "%\(low)%"
+                binds.append(pat)
+                binds.append(pat)
+            }
+
+            var conds: [String] = ["(" + toolOrs.joined(separator: " OR ") + ")"]
+            if !ws.isEmpty {
+                conds.append("(workspace_path = ? OR cwd = ?)")
+                binds.append(ws)
+                binds.append(ws)
+            }
+            if !needle.isEmpty {
+                conds.append("(LOWER(COALESCE(target_summary, '')) LIKE ? OR LOWER(COALESCE(args_json, '')) LIKE ?)")
+                let npat = "%\(needle)%"
+                binds.append(npat)
+                binds.append(npat)
+            }
+
+            let sql = """
+            SELECT tool_call_id, session_key, harness, conversation_id, workspace_path, cwd,
+                   step_idx, model_name, user_prompt_preview, started_at, ended_at, duration_ms,
+                   tool_name, host_exec, bypass_stripped, target_summary, args_json, hook_decision, hook_reason,
+                   status, error_text
+            FROM tool_calls
+            WHERE \(conds.joined(separator: " AND "))
+            ORDER BY started_at DESC
+            LIMIT 25;
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let st = stmt else {
+                return nil
+            }
+            defer { sqlite3_finalize(st) }
+            for (idx, val) in binds.enumerated() {
+                bindText(st, Int32(idx + 1), val)
+            }
+
+            var candidates: [ToolCallRow] = []
+            while sqlite3_step(st) == SQLITE_ROW {
+                candidates.append(scanToolCall(st))
+            }
+            if let sk = sessionKey?.trimmingCharacters(in: .whitespacesAndNewlines), !sk.isEmpty {
+                if let exactSess = candidates.first(where: { $0.sessionKey == sk }) {
+                    return exactSess
+                }
+            }
+            return candidates.first
+        } ?? nil
+    }
+
     private func appendSessionFilter(sessionKey: String?, conds: inout [String], binds: inout [String]) {
         guard let sk = sessionKey, !sk.isEmpty else { return }
         let extractedConv = Self.extractConversationID(fromSessionKey: sk)

@@ -349,3 +349,87 @@ func TestGlobalAndProjectModesPrecedenceAndInheritance(t *testing.T) {
 		t.Fatalf("expected monorepo lockdown to persist across restart, got cfg=%s eff=%s", cfgMono, effMono)
 	}
 }
+
+func TestSessionScopedEphemeralRuleIsolationAndRevoke(t *testing.T) {
+	home := t.TempDir()
+	layout, err := paths.NewLayout(filepath.Join(home, "cagey"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	eng, err := NewEngine(EngineOptions{
+		Layout:             layout,
+		DefaultProjectMode: ProjectModeSteady,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	ws := filepath.Join(home, "code")
+	_ = os.MkdirAll(ws, 0o755)
+
+	eph, err := eng.AddEphemeralRule(Rule{
+		Action: ActionAllow,
+		Scope: RuleScope{
+			Type:       ScopeSession,
+			Workspace:  ws,
+			SessionKey: "omp:conv:sess-1",
+		},
+		Match: RuleMatch{
+			Host:    "example.com",
+			Methods: []string{"GET"},
+			Path:    "/**",
+		},
+	})
+	if err != nil {
+		t.Fatalf("AddEphemeralRule: %v", err)
+	}
+
+	// Session 1 in ~/code is allowed.
+	dec1 := eng.EvaluateL7(EvalInput{
+		Harness:    "omp",
+		Workspace:  ws,
+		SessionKey: "omp:conv:sess-1",
+		Host:       "example.com",
+		Port:       80,
+		Method:     "GET",
+		Path:       "/",
+	})
+	if dec1.Action != ActionAllow || dec1.MatchedRuleID != eph.ID {
+		t.Fatalf("expected sess-1 to be allowed by %s, got %#v", eph.ID, dec1)
+	}
+
+	// Session 2 in the SAME ~/code workspace must be blocked!
+	dec2 := eng.EvaluateL7(EvalInput{
+		Harness:    "omp",
+		Workspace:  ws,
+		SessionKey: "omp:conv:sess-2",
+		Host:       "example.com",
+		Port:       80,
+		Method:     "GET",
+		Path:       "/",
+	})
+	if dec2.Action != ActionDeny {
+		t.Fatalf("expected sess-2 in same workspace to be blocked, got %#v", dec2)
+	}
+
+	// Revoking via RevokeProjectGrant works even when ~/code has no persistent YAML profile on disk.
+	cat, err := eng.RevokeProjectGrant(ws, eph.ID)
+	if err != nil || cat != "network_rule" {
+		t.Fatalf("RevokeProjectGrant(%s): cat=%q err=%v", eph.ID, cat, err)
+	}
+
+	dec1After := eng.EvaluateL7(EvalInput{
+		Harness:    "omp",
+		Workspace:  ws,
+		SessionKey: "omp:conv:sess-1",
+		Host:       "example.com",
+		Port:       80,
+		Method:     "GET",
+		Path:       "/",
+	})
+	if dec1After.Action != ActionDeny {
+		t.Fatalf("expected sess-1 to be blocked after RevokeProjectGrant, got %#v", dec1After)
+	}
+}

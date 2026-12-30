@@ -47,6 +47,7 @@ type PromptRequest struct {
 	SessionKey         string
 	SessionDisplayName string
 	ConversationID     string
+	ToolCallID         string
 	WorkspacePath      string
 	PID                int
 	Binary             string
@@ -519,7 +520,9 @@ func (m *Manager) Resolve(requestID string, res Resolution, resolvedBy string) e
 					Match: trust.RuleMatch{
 						Host: reqCopy.Host,
 					},
-					Rationale: "approved via interactive popup",
+					Rationale:        "approved via interactive popup",
+					SourceToolCallID: reqCopy.ToolCallID,
+					SourceSessionKey: reqCopy.SessionKey,
 				})
 				if err != nil {
 					return err
@@ -533,7 +536,9 @@ func (m *Manager) Resolve(requestID string, res Resolution, resolvedBy string) e
 						Type:       trust.ScopeSession,
 						SessionKey: reqCopy.SessionKey,
 					},
-					Match: trust.RuleMatch{Host: reqCopy.Host},
+					Match:            trust.RuleMatch{Host: reqCopy.Host},
+					SourceToolCallID: reqCopy.ToolCallID,
+					SourceSessionKey: reqCopy.SessionKey,
 				})
 				if err != nil {
 					return err
@@ -547,9 +552,12 @@ func (m *Manager) Resolve(requestID string, res Resolution, resolvedBy string) e
 				Action: trust.ActionAllow,
 				Scope: trust.RuleScope{
 					Type:       trust.ScopeSession,
+					Workspace:  reqCopy.WorkspacePath,
 					SessionKey: reqCopy.SessionKey,
 				},
-				Match: trust.RuleMatch{Host: reqCopy.Host},
+				Match:            trust.RuleMatch{Host: reqCopy.Host},
+				SourceToolCallID: reqCopy.ToolCallID,
+				SourceSessionKey: reqCopy.SessionKey,
 			})
 			if err != nil {
 				return err
@@ -562,12 +570,15 @@ func (m *Manager) Resolve(requestID string, res Resolution, resolvedBy string) e
 				Action: trust.ActionAllow,
 				Scope: trust.RuleScope{
 					Type:       trust.ScopeSession,
+					Workspace:  reqCopy.WorkspacePath,
 					SessionKey: reqCopy.SessionKey,
 				},
 				Match: trust.RuleMatch{
 					Host:    reqCopy.Host,
 					Methods: []string{"GET", "HEAD"},
 				},
+				SourceToolCallID: reqCopy.ToolCallID,
+				SourceSessionKey: reqCopy.SessionKey,
 			})
 			if err != nil {
 				return err
@@ -588,10 +599,19 @@ func (m *Manager) Resolve(requestID string, res Resolution, resolvedBy string) e
 				return errors.New("custom_rule requires rule payload")
 			}
 			rule := *res.CustomRule
+			if rule.SourceToolCallID == "" {
+				rule.SourceToolCallID = reqCopy.ToolCallID
+			}
+			if rule.SourceSessionKey == "" {
+				rule.SourceSessionKey = reqCopy.SessionKey
+			}
 			switch rule.Scope.Type {
 			case trust.ScopeSession, trust.ScopeOnce:
 				if rule.Scope.SessionKey == "" {
 					rule.Scope.SessionKey = reqCopy.SessionKey
+				}
+				if rule.Scope.Workspace == "" && reqCopy.WorkspacePath != "" {
+					rule.Scope.Workspace = reqCopy.WorkspacePath
 				}
 				if _, err := m.trustEng.AddEphemeralRule(rule); err != nil {
 					return err

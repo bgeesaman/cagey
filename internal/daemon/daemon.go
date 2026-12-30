@@ -16,6 +16,7 @@ import (
 
 	"github.com/bgeesaman/cagey/internal/approval"
 	"github.com/bgeesaman/cagey/internal/ca"
+	"github.com/bgeesaman/cagey/internal/harness"
 	"github.com/bgeesaman/cagey/internal/ipc"
 	"github.com/bgeesaman/cagey/internal/paths"
 	"github.com/bgeesaman/cagey/internal/procinfo"
@@ -88,6 +89,7 @@ type Daemon struct {
 	sessMu         sync.Mutex
 	activeSessions map[string]activeSessionState
 	controlPorts   map[int]struct{}
+	cfgMu          sync.Mutex
 
 	stopCh   chan struct{}
 	closeOne sync.Once
@@ -281,8 +283,18 @@ func (d *Daemon) Start() error {
 	}
 	_ = paths.WritePrivateFile(d.layout.DaemonPIDPath, []byte(strconv.Itoa(os.Getpid())+"\n"))
 
+	harness.RefreshExistingPiExtensions(d.cageyBinPath, d.userHome)
+
 	if d.uiSup != nil {
 		d.uiSup.Start()
+	}
+
+	if d.convSyncer != nil {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			d.convSyncer.ForceSyncNow(ctx)
+		}()
 	}
 
 	d.wg.Add(1)
@@ -298,8 +310,12 @@ func (d *Daemon) maintenanceLoop() {
 	modeWatchTicker := time.NewTicker(1 * time.Second)
 	defer modeWatchTicker.Stop()
 
-	syncTicker := time.NewTicker(15 * time.Second)
+	syncTicker := time.NewTicker(4 * time.Second)
 	defer syncTicker.Stop()
+
+	coverageTicker := time.NewTicker(30 * time.Second)
+	defer coverageTicker.Stop()
+	lastCoverageDigest := d.harnessCoverageDigest()
 
 	for {
 		select {
@@ -309,6 +325,11 @@ func (d *Daemon) maintenanceLoop() {
 			_ = d.store.PruneOlderThan(context.Background(), d.cfg.Logging.RetentionDays)
 		case <-modeWatchTicker.C:
 			if d.trustEng.ExpireStaleBypasses() {
+				d.ipcSrv.BroadcastStateSnapshot()
+			}
+		case <-coverageTicker.C:
+			if dig := d.harnessCoverageDigest(); dig != lastCoverageDigest {
+				lastCoverageDigest = dig
 				d.ipcSrv.BroadcastStateSnapshot()
 			}
 		case <-syncTicker.C:
@@ -353,6 +374,105 @@ func (d *Daemon) ProxyServer() *proxy.Server         { return d.proxySrv }
 func (d *Daemon) IPCServer() *ipc.Server             { return d.ipcSrv }
 func (d *Daemon) ActiveListeners() []string          { return d.proxySrv.ActiveListeners() }
 func (d *Daemon) BypassDefaultMinutes() int          { return trust.ClampBypassMinutes(d.cfg.Bypass.DefaultMinutes) }
+
+func (d *Daemon) HarnessCoverage() []harness.HarnessCoverage {
+	d.cfgMu.Lock()
+	ignored := append([]string(nil), d.cfg.IgnoredHarnesses...)
+	d.cfgMu.Unlock()
+
+	cov, err := harness.CheckCoverage(harness.CoverageOptions{
+		IgnoredHarnesses: ignored,
+		UserHomeOverride: d.userHome,
+	})
+	if err != nil {
+		return nil
+	}
+	return cov
+}
+
+func (d *Daemon) harnessCoverageDigest() string {
+	var sb strings.Builder
+	for _, c := range d.HarnessCoverage() {
+		sb.WriteString(c.Harness)
+		sb.WriteByte(':')
+		if c.Installed {
+			sb.WriteByte('1')
+		} else {
+			sb.WriteByte('0')
+		}
+		if c.Protected {
+			sb.WriteByte('1')
+		} else {
+			sb.WriteByte('0')
+		}
+		if c.Ignored {
+			sb.WriteByte('1')
+		} else {
+			sb.WriteByte('0')
+		}
+		sb.WriteByte(';')
+	}
+	return sb.String()
+}
+
+func isValidSupportedHarness(name string) (string, bool) {
+	nh := strings.ToLower(strings.TrimSpace(name))
+	for _, s := range harness.AllSupportedHarnesses {
+		if nh == s {
+			return nh, true
+		}
+	}
+	return "", false
+}
+
+func (d *Daemon) ProtectHarness(harnessName string) error {
+	nh, ok := isValidSupportedHarness(harnessName)
+	if !ok {
+		return fmt.Errorf("unsupported harness %q", harnessName)
+	}
+	_, err := harness.Init(harness.InitOptions{
+		Layout:       d.layout,
+		Harnesses:    []string{nh},
+		CageyBinary:  d.cageyBinPath,
+		ProxyAddress: d.proxySrv.Addr(),
+		SkipKeychain: true,
+	})
+	if err != nil {
+		return err
+	}
+	_ = d.SetHarnessIgnored(nh, false)
+	return nil
+}
+
+func (d *Daemon) SetHarnessIgnored(harnessName string, ignored bool) error {
+	nh, ok := isValidSupportedHarness(harnessName)
+	if !ok {
+		return fmt.Errorf("unsupported harness %q", harnessName)
+	}
+	d.cfgMu.Lock()
+	defer d.cfgMu.Unlock()
+
+	filtered := make([]string, 0, len(d.cfg.IgnoredHarnesses)+1)
+	for _, existing := range d.cfg.IgnoredHarnesses {
+		eh := strings.ToLower(strings.TrimSpace(existing))
+		if eh != "" && eh != nh {
+			filtered = append(filtered, eh)
+		}
+	}
+	if ignored {
+		filtered = append(filtered, nh)
+	}
+	d.cfg.IgnoredHarnesses = filtered
+	return paths.SaveConfig(d.layout.ConfigPath, d.cfg)
+}
+
+func (d *Daemon) ReloadConfigIgnoredHarnesses() {
+	if loaded, err := paths.LoadConfig(d.layout.ConfigPath); err == nil {
+		d.cfgMu.Lock()
+		d.cfg.IgnoredHarnesses = loaded.IgnoredHarnesses
+		d.cfgMu.Unlock()
+	}
+}
 
 // PrepareExec compiles or refreshes `convs/<session-id>/sandbox.sb`, prepares synthetic credentials
 // and filtered ssh-agent socket, and returns the execution configuration to `cagey exec`.
@@ -546,6 +666,9 @@ func (d *Daemon) HandleHookPre(ctx context.Context, ev ipc.HookPreEvent) error {
 
 func (d *Daemon) HandleHookPost(ctx context.Context, ev ipc.HookPostEvent) error {
 	d.correlator.End(ev.ToolCallID)
+	if ev.SessionKey != "" && ev.SessionTitle != "" {
+		_ = d.store.UpdateExistingSessionByKey(ctx, ev.SessionKey, ev.SessionTitle, "", "", "")
+	}
 	var endedAt time.Time
 	if ev.EndedAt != "" {
 		if t, err := time.Parse(time.RFC3339Nano, ev.EndedAt); err == nil {
@@ -673,6 +796,9 @@ func (d *Daemon) ExecuteHostCommand(ctx context.Context, req ipc.ExecuteHostComm
 
 	sessionKey := fmt.Sprintf("%s:conv:%s", nonEmpty(req.Harness, "agy"), nonEmpty(req.SessionID, "default"))
 	tcID := fmt.Sprintf("hcmd-%d", time.Now().UTC().UnixNano())
+	if grantID != "" {
+		d.trustEng.SetGrantProvenance(ws, grantID, tcID, sessionKey)
+	}
 	_ = d.store.InsertToolCallPre(ctx, store.ToolCallRecord{
 		ToolCallID:     tcID,
 		SessionKey:     sessionKey,

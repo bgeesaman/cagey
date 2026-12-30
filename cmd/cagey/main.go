@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -23,6 +24,7 @@ import (
 
 // Optional subcommand hooks wired as M2 and M3 packages are added.
 var (
+	version         = "0.2.0"
 	subcommandHooks = map[string]func([]string) error{}
 	daemonAttachFns []func(*daemon.Daemon) error
 )
@@ -48,6 +50,14 @@ func run(args []string) error {
 	switch args[0] {
 	case "help", "-h", "--help":
 		printUsage()
+		return nil
+	case "version", "-v", "--version":
+		for _, a := range args[1:] {
+			if a == "--json" {
+				return writeJSON(map[string]string{"version": version})
+			}
+		}
+		fmt.Printf("cagey %s\n", version)
 		return nil
 	case "daemon":
 		return cmdDaemon(args[1:])
@@ -82,7 +92,7 @@ func printUsage() {
 Usage:
   cagey init [--harness agy,claude,codex,omp,pi] [--skip-keychain] [--binary <path>]
   cagey uninstall [--harness agy,claude,codex,omp,pi] [--skip-keychain]
-  cagey daemon [--no-ui] [--config <path>]
+  cagey daemon [start|stop|restart|status] [--no-ui] [--config <path>]
   cagey exec [--harness <h>] [--session <id>] [--tool-call-id <tid>] [--workspace <dir>] [--cwd <dir>] [-c <cmd> | -- <prog> [args...]]
   cagey ssh-proxy [--session <id>] [--harness <h>] <host> <port>
   cagey status [--json]
@@ -97,7 +107,8 @@ Usage:
   cagey approve <request-id> [--scope project|session|get-session|once]
   cagey deny <request-id>
   cagey hook [--harness agy|claude|codex|omp|pi]
-  cagey mcp [--harness <h>] [--forensics]`)
+  cagey mcp [--harness <h>] [--forensics]
+  cagey version [--json]`)
 }
 
 func cmdExec(args []string) int {
@@ -161,6 +172,70 @@ func cmdExec(args []string) int {
 }
 
 func cmdDaemon(args []string) error {
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		sub := strings.ToLower(strings.TrimSpace(args[0]))
+		rest := args[1:]
+		switch sub {
+		case "status":
+			return cmdStatus(rest)
+		case "stop":
+			layout, err := paths.Resolve()
+			if err != nil {
+				return err
+			}
+			stoppedPID, err := stopBackgroundDaemon(layout)
+			if err != nil {
+				return err
+			}
+			if stoppedPID == 0 {
+				fmt.Println("cagey daemon is not running")
+			} else {
+				fmt.Printf("Stopped cagey daemon (pid %d)\n", stoppedPID)
+			}
+			return nil
+		case "start":
+			layout, err := paths.Resolve()
+			if err != nil {
+				return err
+			}
+			if err := ensureBackgroundDaemon(layout, ""); err != nil {
+				return err
+			}
+			pid := queryRunningDaemonPID(layout)
+			if pid > 0 {
+				fmt.Printf("cagey daemon running (pid %d)\n", pid)
+			} else {
+				fmt.Println("cagey daemon started")
+			}
+			return nil
+		case "restart":
+			layout, err := paths.Resolve()
+			if err != nil {
+				return err
+			}
+			oldPID, err := stopBackgroundDaemon(layout)
+			if err != nil {
+				return err
+			}
+			if err := ensureBackgroundDaemon(layout, ""); err != nil {
+				return err
+			}
+			newPID := queryRunningDaemonPID(layout)
+			if oldPID > 0 && newPID > 0 {
+				fmt.Printf("Restarted cagey daemon (pid %d -> %d)\n", oldPID, newPID)
+			} else if newPID > 0 {
+				fmt.Printf("Started cagey daemon (pid %d)\n", newPID)
+			} else {
+				fmt.Println("Restarted cagey daemon")
+			}
+			return nil
+		case "run":
+			args = rest
+		default:
+			return fmt.Errorf("unknown 'cagey daemon' subcommand %q (valid: start, stop, restart, status, run)", args[0])
+		}
+	}
+
 	fs := flag.NewFlagSet("daemon", flag.ContinueOnError)
 	configPath := fs.String("config", "", "optional override path to config.yaml")
 	noUI := fs.Bool("no-ui", false, "do not supervise cagey-ui companion process")
@@ -210,6 +285,45 @@ func cmdDaemon(args []string) error {
 	return d.Close()
 }
 
+func queryRunningDaemonPID(layout *paths.Layout) int {
+	ctx, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
+	defer cancel()
+	resp, err := ipc.CallAdmin(ctx, layout.AdminSockPath, ipc.AdminRequest{Type: "status"})
+	if err == nil && resp.OK {
+		raw, _ := json.Marshal(resp.Data)
+		var st ipc.StatusSnapshot
+		if json.Unmarshal(raw, &st) == nil && st.PID > 0 {
+			return st.PID
+		}
+	}
+	if data, err := os.ReadFile(layout.DaemonPIDPath); err == nil {
+		if pid, pErr := strconv.Atoi(strings.TrimSpace(string(data))); pErr == nil && pid > 0 {
+			if syscall.Kill(pid, 0) == nil {
+				return pid
+			}
+		}
+	}
+	return 0
+}
+
+func stopBackgroundDaemon(layout *paths.Layout) (int, error) {
+	pid := queryRunningDaemonPID(layout)
+	if pid <= 0 {
+		return 0, nil
+	}
+	if err := syscall.Kill(pid, syscall.SIGTERM); err != nil && !errors.Is(err, syscall.ESRCH) {
+		return pid, fmt.Errorf("stop cagey daemon (pid %d): %w", pid, err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if syscall.Kill(pid, 0) != nil {
+			return pid, nil
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	return pid, fmt.Errorf("timed out waiting for cagey daemon (pid %d) to exit", pid)
+}
+
 func cmdStatus(args []string) error {
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
 	asJSON := fs.Bool("json", false, "output JSON")
@@ -252,6 +366,30 @@ func cmdStatus(args []string) error {
 		fmt.Printf("Global mode:       %s (default project mode: %s)\n", st.GlobalMode, st.DefaultProjectMode)
 	}
 	fmt.Printf("Listeners:         %s\n", strings.Join(st.ActiveListeners, ", "))
+	if len(st.Harnesses) > 0 {
+		var parts []string
+		var unprot []string
+		for _, h := range st.Harnesses {
+			if !h.Installed {
+				continue
+			}
+			switch {
+			case h.Protected:
+				parts = append(parts, h.Harness+" ✓")
+			case h.Ignored:
+				parts = append(parts, h.Harness+" (ignored)")
+			default:
+				parts = append(parts, h.Harness+" ⚠️ unprotected")
+				unprot = append(unprot, h.Harness)
+			}
+		}
+		if len(parts) > 0 {
+			fmt.Printf("Agents:            %s\n", strings.Join(parts, ", "))
+		}
+		if len(unprot) > 0 {
+			fmt.Printf("                   -> Run 'cagey init --harness %s' to protect\n", strings.Join(unprot, ","))
+		}
+	}
 	fmt.Printf("Trusted projects:  %d\n", st.ProjectCount)
 	fmt.Printf("L7 rules:          %d persistent, %d ephemeral\n", st.PersistentRuleCount, st.EphemeralRuleCount)
 	fmt.Printf("Pending approvals: %d\n", len(st.PendingApprovals))
