@@ -262,6 +262,8 @@ if [[ ! "${SHA256}" =~ ^[0-9a-f]{64}$ ]]; then
   exit 1
 fi
 
+git -C "${TAP_DIR}" pull --rebase origin main
+
 /usr/bin/python3 - "${FORMULA_PATH}" "${TARBALL_URL}" "${SHA256}" <<'PY'
 import pathlib, re, sys
 
@@ -276,7 +278,6 @@ if c1 != 1 or c2 != 1:
 formula_path.write_text(src, encoding="utf-8")
 PY
 
-git -C "${TAP_DIR}" pull --rebase origin main
 git -C "${TAP_DIR}" add Formula/cagey.rb
 notify_hw_key_if_headless "Touch hardware key (4/4): sign & push homebrew-tap (${VERSION})"
 git -C "${TAP_DIR}" commit -m "cagey ${VERSION}"
