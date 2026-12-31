@@ -260,6 +260,20 @@ func Run(ctx context.Context, opts Options) int {
 	return 0
 }
 
+func isOuterSandboxPermErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) || os.IsPermission(err)
+}
+
+func outerSandboxDiagnostic(adminSock string, cause error) error {
+	return fmt.Errorf(
+		"outer OS sandbox blocked access to cagey daemon (%s: %v) — macOS cannot nest Seatbelt sandboxes; switch Antigravity out of 'auto' / '--sandbox' mode (press Shift+Tab to switch to accept-edits, or run 'cagey init --harness agy')",
+		adminSock, cause,
+	)
+}
+
 // EnsureDaemonRunning ensures `cagey daemon` is reachable at layout.AdminSockPath,
 // auto-starting it detached under daemon.start.lock in normal CLI runs (skipped during `go test` or CAGEY_NO_AUTOSTART=1).
 func EnsureDaemonRunning(ctx context.Context, layout *paths.Layout, daemonBin string) error {
@@ -268,6 +282,9 @@ func EnsureDaemonRunning(ctx context.Context, layout *paths.Layout, daemonBin st
 	cancel()
 	if pingErr == nil {
 		return nil
+	}
+	if isOuterSandboxPermErr(pingErr) {
+		return outerSandboxDiagnostic(layout.AdminSockPath, pingErr)
 	}
 	if os.Getenv("CAGEY_NO_AUTOSTART") == "1" || strings.HasSuffix(os.Args[0], ".test") {
 		return fmt.Errorf("cannot reach cagey daemon at %s (%w)", layout.AdminSockPath, pingErr)
@@ -352,6 +369,9 @@ func callPrepareWithAutoStart(
 		var rej *rpcRejectionError
 		if errors.As(err, &rej) {
 			return ipc.PrepareExecResponse{}, err
+		}
+		if isOuterSandboxPermErr(err) {
+			return ipc.PrepareExecResponse{}, outerSandboxDiagnostic(adminSock, err)
 		}
 		if opts.NoAutoStart || os.Getenv("CAGEY_NO_AUTOSTART") == "1" {
 			return ipc.PrepareExecResponse{}, fmt.Errorf("cannot reach cagey daemon at %s (%w)", adminSock, err)

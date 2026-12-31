@@ -249,6 +249,7 @@ func cmdMCP(args []string) error {
 		Harness:       *harnessName,
 		ForensicsMode: *forensics,
 		WorkspacePath: *workspace,
+		Version:       version,
 	})
 	if err != nil {
 		return err
@@ -362,6 +363,7 @@ func cmdMCPCommit(args []string) error {
 		WorkspacePath: ws,
 		SessionID:     *sessionID,
 		ToolCallID:    tcID,
+		Version:       version,
 	})
 	if err != nil {
 		return err

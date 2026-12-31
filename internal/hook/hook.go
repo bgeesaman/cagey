@@ -184,7 +184,7 @@ func Execute(r io.Reader, w io.Writer, opts Options) error {
 
 	var registered bool
 	if !(res.AlreadyRewritten && hasExistingToolCallInStore(layout, sessionKey, rec.ToolCallID)) {
-		registered = recordPreToolUse(layout, rec, res.TicketToolName, res.TicketArgsHash, execToken)
+		registered = recordPreToolUse(layout, rec, res.TicketToolName, res.TicketArgsHash, execToken, in.ArtifactDir)
 	}
 	if res.ShellRewrite != nil {
 		rewrittenCmd := finalizeShellRewrite(res.ShellRewrite, registered)
@@ -1370,7 +1370,7 @@ func handlePostToolUse(layout *paths.Layout, in normalizedHookInput) {
 	_ = st.FinalizeToolCallPostForSession(dbCtx, in.ToolCallID, sessionKey, now, in.ErrorText)
 }
 
-func recordPreToolUse(layout *paths.Layout, rec store.ToolCallRecord, ticketTool, ticketHash, execToken string) bool {
+func recordPreToolUse(layout *paths.Layout, rec store.ToolCallRecord, ticketTool, ticketHash, execToken, artifactDir string) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 	defer cancel()
 
@@ -1381,6 +1381,7 @@ func recordPreToolUse(layout *paths.Layout, rec store.ToolCallRecord, ticketTool
 			ExecToken:      execToken,
 			LSAddress:      strings.TrimSpace(os.Getenv("ANTIGRAVITY_LS_ADDRESS")),
 			CSRFToken:      strings.TrimSpace(os.Getenv("ANTIGRAVITY_CSRF_TOKEN")),
+			ArtifactDir:    strings.TrimSpace(artifactDir),
 			TicketToolName: ticketTool,
 			TicketArgsHash: ticketHash,
 		},

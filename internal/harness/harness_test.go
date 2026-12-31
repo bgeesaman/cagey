@@ -2,6 +2,9 @@ package harness
 
 import (
 	"context"
+	"encoding/json"
+	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -95,10 +98,15 @@ codex_hooks = true
 		t.Fatalf("unexpected InitReport: %#v", rep)
 	}
 
-	// Verify 1: agy plugin installed with enableTerminalSandbox=false while preserving user hooks
+	// Verify 1: agy plugin installed with enableTerminalSandbox=false, agentMode="accept-edits", and command(cagey) allow rules while preserving user hooks
 	agySettings, _ := os.ReadFile(filepath.Join(geminiDir, "antigravity-cli", "settings.json"))
-	if !strings.Contains(string(agySettings), `"enableTerminalSandbox": false`) || !strings.Contains(string(agySettings), `read_file(/keep/me)`) {
-		t.Fatalf("unexpected agy settings.json: %s", string(agySettings))
+	agySettingsStr := string(agySettings)
+	if !strings.Contains(agySettingsStr, `"enableTerminalSandbox": false`) ||
+		!strings.Contains(agySettingsStr, `"agentMode": "accept-edits"`) ||
+		!strings.Contains(agySettingsStr, `"command(cagey)"`) ||
+		!strings.Contains(agySettingsStr, `"command(/opt/homebrew/bin/cagey)"`) ||
+		!strings.Contains(agySettingsStr, `read_file(/keep/me)`) {
+		t.Fatalf("unexpected agy settings.json: %s", agySettingsStr)
 	}
 	agyHooksGlobal, _ := os.ReadFile(filepath.Join(geminiDir, "config", "hooks.json"))
 	if !strings.Contains(string(agyHooksGlobal), "user-hook") {
@@ -196,6 +204,10 @@ console.log("EXTENSION_OK");
 
 	if _, err := os.Stat(filepath.Join(geminiDir, "config", "plugins", "cagey")); !os.IsNotExist(err) {
 		t.Fatalf("expected agy cagey plugin removed on uninstall")
+	}
+	agyAfterUninstall, _ := os.ReadFile(filepath.Join(geminiDir, "antigravity-cli", "settings.json"))
+	if strings.Contains(string(agyAfterUninstall), `"agentMode"`) || strings.Contains(string(agyAfterUninstall), `command(cagey)`) || !strings.Contains(string(agyAfterUninstall), `read_file(/keep/me)`) {
+		t.Fatalf("agy settings.json not restored cleanly on uninstall:\n%s", string(agyAfterUninstall))
 	}
 	clAfter, _ := os.ReadFile(filepath.Join(claudeDir, "settings.json"))
 	if strings.Contains(string(clAfter), "hook --harness=claude") || !strings.Contains(string(clAfter), "echo user-hook") {
@@ -548,5 +560,272 @@ func TestRefreshExistingHookTimeoutsUpgradesLegacy60OnlyOnCageyPreToolUse(t *tes
 
 	if _, err := os.Stat(cxHooks); !os.IsNotExist(err) {
 		t.Fatalf("RefreshExistingHookTimeouts must not touch uninitialized codex dir!")
+	}
+}
+
+type mockRoundTripper func(*http.Request) (*http.Response, error)
+
+func (f mockRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestAgySubagentTitleSyncAndFallbackToConversationID(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "traffic.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	wsRepo := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(wsRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	canonWS := paths.RealPathClean(wsRepo)
+
+	geminiHome := filepath.Join(tmp, "gemini")
+	parentID := "11111111-aaaa-4444-8888-000000000001"
+	child1ID := "a7e74b91-bbbb-4444-8888-000000000002" // TypeName + Role -> "research: Security and Correctness Reviewer"
+	child2ID := "c4d89e10-cccc-4444-8888-000000000003" // TypeName only -> "self"
+	child3ID := "f3cd2e24-dddd-4444-8888-000000000004" // Unlisted in transcript -> fallback to "f3cd2e24"
+	decoyID := "ec33ebf9-0cba-4100-8142-c61503f6c587"  // Mentioned in read_file output; must NOT match!
+
+	parentLogsDir := filepath.Join(geminiHome, "antigravity-cli", "brain", parentID, ".system_generated", "logs")
+	if err := os.MkdirAll(parentLogsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	transcriptLines := []string{
+		`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"Audit the compact command rewriting changes"}`,
+		`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[` +
+			`{"name":"read_file","args":{"Path":"\"docs/hooks.md\""}},` +
+			`{"name":"invoke_subagent","args":{"Model":"\"pro\"","Role":"\"Security and Correctness Reviewer\"","TypeName":"\"research\""}},` +
+			`{"name":"invoke_subagent","args":{"Prompt":"\"Run unit tests\"","TypeName":"\"self\""}}` +
+			`]}`,
+		`{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","content":"Example payload:\n{\n  \"conversationId\": \"` + decoyID + `\"\n}"}`,
+		`{"step_index":3,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","content":"Background task heartbeat"}`,
+		`{"step_index":4,"source":"MODEL","type":"GENERIC","status":"DONE","content":"Created At: 2026-12-30T17:19:01-05:00\nCompleted At: 2026-12-30T17:19:01-05:00\nCreated the following subagent:\n{\n  \"conversationId\":  \"` + child1ID + `\",\n  \"logAbsoluteUri\":  \"file:///tmp/log1\"\n}\n"}`,
+		`{"step_index":5,"source":"MODEL","type":"GENERIC","status":"DONE","content":"Created the following subagent:\n{\n  \"conversationId\":  \"` + child2ID + `\"\n}\n"}`,
+	}
+	if err := os.WriteFile(filepath.Join(parentLogsDir, "transcript.jsonl"), []byte(strings.Join(transcriptLines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	for _, cid := range []string{parentID, child1ID, child2ID, child3ID, decoyID} {
+		if err := st.InsertToolCallPre(ctx, store.ToolCallRecord{
+			ToolCallID:     "tc-" + cid[:8],
+			SessionKey:     "agy:conv:" + cid,
+			Harness:        "agy",
+			ConversationID: cid,
+			WorkspacePath:  canonWS,
+			ToolName:       "run_command",
+			HookDecision:   "rewrite",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Phase 1: Even before ConversationService runs, local transcript sync discovers child1 & child2
+	// (setting both parent_conversation_id and "<TypeName>: <Role>"), while ignoring decoyID and
+	// leaving unlisted child3 on its 8-char conversation ID fallback ("f3cd2e24").
+	syncer := NewConversationSyncer(st)
+	defer syncer.Close()
+	syncer.SetGeminiHomeForTest(geminiHome)
+	syncer.ForceSyncNow(ctx)
+
+	if got := st.GetSessionDisplayName(ctx, "agy:conv:"+child1ID, child1ID); got != "research: Security and Correctness Reviewer" {
+		t.Fatalf("child1 displayName = %q, want %q", got, "research: Security and Correctness Reviewer")
+	}
+	if got := st.GetSessionDisplayName(ctx, "agy:conv:"+child2ID, child2ID); got != "self" {
+		t.Fatalf("child2 displayName = %q, want %q", got, "self")
+	}
+	if got := st.GetSessionDisplayName(ctx, "agy:conv:"+child3ID, child3ID); got != "f3cd2e24" {
+		t.Fatalf("child3 fallback displayName = %q, want %q", got, "f3cd2e24")
+	}
+	if got := st.GetSessionDisplayName(ctx, "agy:conv:"+decoyID, decoyID); got != "ec33ebf9" {
+		t.Fatalf("decoyID must not pick up subagent title from read_file output; got %q", got)
+	}
+
+	// Phase 2: Verify ConversationService/GetConversation path (where parent isn't in ListSessions
+	// or comes from a custom ObservedArtifactDir) resolves "<TypeName>: <Role>" on first ObserveEndpoint,
+	// while still honoring an explicit annotations.title if one is set on ConversationService.
+	customRoot := filepath.Join(tmp, "custom-agy", "brain")
+	parent2ID := "22222222-eeee-4444-8888-000000000010"
+	child4ID := "99887766-ffff-4444-8888-000000000011"
+	parent2Logs := filepath.Join(customRoot, parent2ID, ".system_generated", "logs")
+	if err := os.MkdirAll(parent2Logs, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p2Transcript := strings.Join([]string{
+		`{"step_index":1,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"invoke_subagent","args":{"TypeName":"\"go-auditor\"","Role":"\"Race Detector\""}}]}`,
+		`{"step_index":2,"type":"GENERIC","content":"Created the following subagent:\n{\n  \"conversationId\":  \"` + child4ID + `\"\n}"}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(parent2Logs, "transcript.jsonl"), []byte(p2Transcript), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.InsertToolCallPre(ctx, store.ToolCallRecord{
+		ToolCallID:     "tc-child4",
+		SessionKey:     "agy:conv:" + child4ID,
+		Harness:        "agy",
+		ConversationID: child4ID,
+		WorkspacePath:  canonWS,
+		ToolName:       "read_file",
+		HookDecision:   "allow",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	syncer.client.Transport = mockRoundTripper(func(r *http.Request) (*http.Response, error) {
+		var reqBody map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&reqBody)
+		var respObj any
+		if strings.HasSuffix(r.URL.Path, "/ListConversations") {
+			respObj = map[string]any{
+				"conversations": []any{
+					map[string]any{
+						"id":          parentID,
+						"annotations": map[string]any{"title": "Create GitHub PR"},
+						"state":       map[string]any{"summary": ""},
+					},
+				},
+			}
+		} else {
+			cid, _ := reqBody["conversationId"].(string)
+			parentForChild := ""
+			switch cid {
+			case child1ID, child2ID, child3ID:
+				parentForChild = parentID
+			case child4ID:
+				parentForChild = parent2ID
+			}
+			respObj = map[string]any{
+				"conversation": map[string]any{
+					"id":          cid,
+					"metadata":    map[string]any{"parentConversationId": parentForChild},
+					"annotations": map[string]any{"title": ""},
+					"state":       map[string]any{"summary": ""},
+				},
+			}
+		}
+		b, _ := json.Marshal(respObj)
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader(string(b))),
+		}, nil
+	})
+
+	syncer.ObserveArtifactDir(child4ID, filepath.Join(customRoot, child4ID))
+	syncer.ObserveEndpoint(child4ID, "127.0.0.1:49999", "test-csrf")
+	syncer.wg.Wait()
+	syncer.ForceSyncNow(ctx)
+
+	if got := st.GetSessionDisplayName(ctx, "agy:conv:"+parentID, parentID); got != "Create GitHub PR" {
+		t.Fatalf("parent displayName = %q, want %q", got, "Create GitHub PR")
+	}
+	if got := st.GetSessionDisplayName(ctx, "agy:conv:"+child4ID, child4ID); got != "go-auditor: Race Detector" {
+		t.Fatalf("child4 displayName = %q, want %q", got, "go-auditor: Race Detector")
+	}
+	if got := st.GetSessionDisplayName(ctx, "agy:conv:"+child3ID, child3ID); got != "f3cd2e24" {
+		t.Fatalf("child3 must remain on 8-char conversation ID fallback, got %q", got)
+	}
+}
+
+func TestCheckCoverageFlagsAgyAutoModeAndAllowsOmittedEnableTerminalSandbox(t *testing.T) {
+	tmp := t.TempDir()
+	layout, err := paths.NewLayout(filepath.Join(tmp, "cagey-home"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ca.Ensure(layout); err != nil {
+		t.Fatal(err)
+	}
+
+	geminiDir := filepath.Join(tmp, "gemini")
+	if _, err := Init(InitOptions{
+		Layout:       layout,
+		Harnesses:    []string{"agy"},
+		CageyBinary:  "/opt/homebrew/bin/cagey",
+		SkipKeychain: true,
+		GeminiHome:   geminiDir,
+	}); err != nil {
+		t.Fatalf("Init agy: %v", err)
+	}
+
+	// Simulate `agy` saving `/model` where `enableTerminalSandbox: false` is omitted by `omitempty`,
+	// while `"agentMode": "accept-edits"` and `"command(cagey)"` persist: must still report Protected=true!
+	settingsPath := filepath.Join(geminiDir, "antigravity-cli", "settings.json")
+	if err := os.WriteFile(settingsPath, []byte(`{
+  "agentMode": "accept-edits",
+  "model": "Gemini Neon (High)",
+  "permissions": {
+    "allow": [
+      "command(cagey)",
+      "command(/opt/homebrew/bin/cagey)"
+    ]
+  }
+}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	covOK, err := CheckCoverage(CoverageOptions{
+		GeminiHome:             geminiDir,
+		DisableSystemBinLookup: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !covOK[0].Protected {
+		t.Fatalf("expected omitted enableTerminalSandbox with agentMode=accept-edits to remain Protected, got %#v", covOK[0])
+	}
+
+	// Simulate user switching `/config` Agent Mode back to `"auto"` (or deleting `agentMode`): must report Protected=false!
+	if err := os.WriteFile(settingsPath, []byte(`{
+  "agentMode": "auto",
+  "permissions": {"allow": ["command(cagey)"]}
+}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	covAuto, err := CheckCoverage(CoverageOptions{
+		GeminiHome:             geminiDir,
+		DisableSystemBinLookup: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if covAuto[0].Protected {
+		t.Fatalf("expected agentMode=auto to flag agy as unprotected, got %#v", covAuto[0])
+	}
+
+	// Explicit `"agentMode": ""` (default diff-review mode) must be preserved by Init and considered Protected!
+	if err := os.WriteFile(settingsPath, []byte(`{
+  "agentMode": "",
+  "model": "Gemini Neon (High)"
+}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Init(InitOptions{
+		Layout:       layout,
+		Harnesses:    []string{"agy"},
+		CageyBinary:  "/opt/homebrew/bin/cagey",
+		SkipKeychain: true,
+		GeminiHome:   geminiDir,
+	}); err != nil {
+		t.Fatalf("re-Init with explicit empty agentMode: %v", err)
+	}
+	preservedRaw, err := os.ReadFile(settingsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(preservedRaw), `"agentMode": ""`) {
+		t.Fatalf("expected explicit empty agentMode to be preserved, got:\n%s", string(preservedRaw))
+	}
+	covDefaultMode, err := CheckCoverage(CoverageOptions{
+		GeminiHome:             geminiDir,
+		DisableSystemBinLookup: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !covDefaultMode[0].Protected {
+		t.Fatalf("expected explicit empty agentMode with command(cagey) to be Protected, got %#v", covDefaultMode[0])
 	}
 }

@@ -30,6 +30,7 @@ import (
 )
 
 type ConversationSyncer interface {
+	ObserveArtifactDir(convID, artifactDir string)
 	ObserveEndpoint(convID, lsAddress, csrfToken string)
 	SyncNow(ctx context.Context)
 	ForceSyncNow(ctx context.Context)
@@ -916,8 +917,13 @@ func (d *Daemon) HandleHookPreWithTokenStatus(ctx context.Context, ev ipc.HookPr
 			ev.Record.ToolName,
 		)
 	}
-	if d.convSyncer != nil && (ev.LSAddress != "" || ev.Record.ConversationID != "") {
-		d.convSyncer.ObserveEndpoint(ev.Record.ConversationID, ev.LSAddress, ev.CSRFToken)
+	if d.convSyncer != nil {
+		if ev.ArtifactDir != "" {
+			d.convSyncer.ObserveArtifactDir(ev.Record.ConversationID, ev.ArtifactDir)
+		}
+		if ev.LSAddress != "" || ev.Record.ConversationID != "" {
+			d.convSyncer.ObserveEndpoint(ev.Record.ConversationID, ev.LSAddress, ev.CSRFToken)
+		}
 	}
 	return tokenRegistered, nil
 }

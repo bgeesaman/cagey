@@ -314,7 +314,42 @@ func checkAgyProtected(geminiDir string) (bool, string) {
 			}
 		}
 	}
+
+	settingsPath := filepath.Join(geminiDir, "antigravity-cli", "settings.json")
+	root, existed, err := readJSONMap(settingsPath)
+	if err != nil || !existed {
+		return false, "missing Antigravity settings.json (agentMode defaults to auto sandbox)"
+	}
+	if ets, ok := root["enableTerminalSandbox"].(bool); ok && ets {
+		return false, "Antigravity enableTerminalSandbox is true (outer Seatbelt conflicts with cagey)"
+	}
+	modeVal, hasMode := root["agentMode"].(string)
+	if !hasMode || strings.EqualFold(strings.TrimSpace(modeVal), "auto") {
+		return false, "Antigravity agentMode is auto (outer Seatbelt conflicts with cagey)"
+	}
+	if !hasAgyCommandAllowRule(root) {
+		return false, "Antigravity settings.json missing command(cagey) allow rule"
+	}
 	return true, "protected"
+}
+
+func hasAgyCommandAllowRule(root map[string]any) bool {
+	perms, _ := root["permissions"].(map[string]any)
+	if perms == nil {
+		return false
+	}
+	allowList, _ := perms["allow"].([]any)
+	for _, item := range allowList {
+		s, ok := item.(string)
+		if !ok {
+			continue
+		}
+		s = strings.TrimSpace(s)
+		if s == "command(cagey)" || (strings.HasPrefix(s, "command(") && strings.HasSuffix(s, "/cagey)")) {
+			return true
+		}
+	}
+	return false
 }
 
 func hasCageyHookEntry(raw any, harnessHint string) bool {
@@ -644,9 +679,16 @@ func initAgy(geminiDir, cageyBin, _ string, layout *paths.Layout) error {
 		_ = createBackupOnce(settingsPath)
 	}
 
-	// Disable stock static terminal sandbox so `cagey exec` handles per-command Seatbelt without XNU nesting!
+	// Disable stock static terminal sandbox and switch out of `"auto"` mode (which forces Antigravity's
+	// built-in Seatbelt on even when `enableTerminalSandbox` is false) into `"accept-edits"` so `cagey`
+	// handles per-command Seatbelt without XNU nesting.
 	root["enableTerminalSandbox"] = false
 	delete(root, "sandboxProxy")
+	rawMode, hasMode := root["agentMode"]
+	curMode, isStr := rawMode.(string)
+	if !hasMode || !isStr || strings.EqualFold(strings.TrimSpace(curMode), "auto") {
+		root["agentMode"] = "accept-edits"
+	}
 
 	perms, _ := root["permissions"].(map[string]any)
 	if perms == nil {
@@ -656,16 +698,24 @@ func initAgy(geminiDir, cageyBin, _ string, layout *paths.Layout) error {
 	if existing, ok := perms["allow"].([]any); ok {
 		allowList = existing
 	}
-	permEntry := fmt.Sprintf("read_file(%s)", layout.CABundlePath)
-	found := false
-	for _, item := range allowList {
-		if s, ok := item.(string); ok && s == permEntry {
-			found = true
-			break
-		}
+	requiredPerms := []string{
+		fmt.Sprintf("read_file(%s)", layout.CABundlePath),
+		"command(cagey)",
 	}
-	if !found {
-		allowList = append(allowList, permEntry)
+	if cleanBin := strings.TrimSpace(cageyBin); cleanBin != "" && cleanBin != "cagey" {
+		requiredPerms = append(requiredPerms, fmt.Sprintf("command(%s)", cleanBin))
+	}
+	for _, entry := range requiredPerms {
+		found := false
+		for _, item := range allowList {
+			if s, ok := item.(string); ok && strings.TrimSpace(s) == entry {
+				found = true
+				break
+			}
+		}
+		if !found {
+			allowList = append(allowList, entry)
+		}
 	}
 	perms["allow"] = allowList
 	root["permissions"] = perms
@@ -720,25 +770,53 @@ func uninstallAgy(geminiDir string, layout *paths.Layout) error {
 		return err
 	}
 	bakPath := settingsPath + ".cagey.bak"
+	origAllowSet := make(map[string]bool)
 	if bakRoot, hasBak, _ := readJSONMap(bakPath); hasBak {
 		if origETS, ok := bakRoot["enableTerminalSandbox"]; ok {
 			root["enableTerminalSandbox"] = origETS
 		} else {
 			delete(root, "enableTerminalSandbox")
 		}
+		if origAM, ok := bakRoot["agentMode"]; ok {
+			root["agentMode"] = origAM
+		} else {
+			delete(root, "agentMode")
+		}
 		if origSB, ok := bakRoot["sandboxProxy"]; ok {
 			root["sandboxProxy"] = origSB
 		}
+		if bakPerms, ok := bakRoot["permissions"].(map[string]any); ok {
+			if bakAllow, ok := bakPerms["allow"].([]any); ok {
+				for _, item := range bakAllow {
+					if s, ok := item.(string); ok {
+						origAllowSet[strings.TrimSpace(s)] = true
+					}
+				}
+			}
+		}
 	} else {
 		delete(root, "enableTerminalSandbox")
+		if am, ok := root["agentMode"].(string); ok && am == "accept-edits" {
+			delete(root, "agentMode")
+		}
 	}
 
-	permEntry := fmt.Sprintf("read_file(%s)", layout.CABundlePath)
+	caPermEntry := fmt.Sprintf("read_file(%s)", layout.CABundlePath)
+	isManagedAgyPerm := func(entry string) bool {
+		entry = strings.TrimSpace(entry)
+		if origAllowSet[entry] {
+			return false
+		}
+		if entry == caPermEntry || entry == "command(cagey)" {
+			return true
+		}
+		return strings.HasPrefix(entry, "command(") && strings.HasSuffix(entry, "/cagey)")
+	}
 	if perms, ok := root["permissions"].(map[string]any); ok {
 		if allowList, ok := perms["allow"].([]any); ok {
 			filtered := make([]any, 0, len(allowList))
 			for _, item := range allowList {
-				if s, ok := item.(string); ok && s == permEntry {
+				if s, ok := item.(string); ok && isManagedAgyPerm(s) {
 					continue
 				}
 				filtered = append(filtered, item)

@@ -98,8 +98,10 @@ func (l *Layout) EnsureDirs() error {
 		if err := os.MkdirAll(d.path, d.mode); err != nil {
 			return fmt.Errorf("mkdir %s: %w", d.path, err)
 		}
-		if err := os.Chmod(d.path, d.mode); err != nil {
-			return fmt.Errorf("chmod %s: %w", d.path, err)
+		if fi, stErr := os.Lstat(d.path); stErr != nil || fi.Mode().Perm() != d.mode {
+			if err := os.Chmod(d.path, d.mode); err != nil {
+				return fmt.Errorf("chmod %s: %w", d.path, err)
+			}
 		}
 	}
 	return l.VerifySecurity(true)

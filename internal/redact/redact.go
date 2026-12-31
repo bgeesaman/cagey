@@ -492,6 +492,38 @@ func extractTargetSummary(lowerTool string, args map[string]any) string {
 		if srv != "" || tl != "" {
 			return srv + ":" + tl
 		}
+	case "invoke_subagent":
+		tn := strings.TrimSpace(getStringField(args, "TypeName", "typeName", "type_name"))
+		rl := strings.TrimSpace(getStringField(args, "Role", "role"))
+		if tn != "" && rl != "" {
+			return tn + ": " + rl
+		}
+		if tn != "" {
+			return tn
+		}
+		return rl
+	case "define_subagent":
+		return strings.TrimSpace(getStringField(args, "Name", "name"))
+	case "swarm":
+		act := strings.TrimSpace(getStringField(args, "action", "Action"))
+		nm := strings.TrimSpace(getStringField(args, "name", "Name"))
+		if act != "" && nm != "" {
+			return act + ": " + nm
+		}
+		if nm != "" {
+			return nm
+		}
+		return act
+	case "task", "agent":
+		st := strings.TrimSpace(getStringField(args, "subagent_type", "subagentType"))
+		desc := strings.TrimSpace(getStringField(args, "description", "Description"))
+		if st != "" && desc != "" {
+			return st + ": " + desc
+		}
+		if st != "" {
+			return st
+		}
+		return desc
 	}
 	for _, k := range []string{"Path", "path", "file_path", "CommandLine", "command", "host", "provider", "pattern", "query", "url"} {
 		if s := getStringField(args, k); s != "" {

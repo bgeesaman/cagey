@@ -5,6 +5,8 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+
+	"github.com/bgeesaman/cagey/internal/paths"
 )
 
 func TestRedactHeadersAndBinding(t *testing.T) {
@@ -37,5 +39,32 @@ func TestWireCaptureTapRaceSafe(t *testing.T) {
 	capRes := ProcessCapturedBody(tap.CapturedBytes(), tap.TotalBytes(), "application/json", "", 1024)
 	if capRes.Body == nil || strings.Contains(*capRes.Body, "supersecretvalue123") {
 		t.Fatalf("inline secret was not redacted in body: %v", capRes.Body)
+	}
+}
+
+func TestSanitizeToolArgsSubagentTargetSummary(t *testing.T) {
+	cfg := paths.DefaultConfig().Logging
+
+	_, summary := SanitizeToolArgs("invoke_subagent", map[string]any{
+		"TypeName": "research",
+		"Role":     "Security and Correctness Reviewer",
+		"Prompt":   "Audit the sandbox token handling",
+	}, cfg)
+	if summary != "research: Security and Correctness Reviewer" {
+		t.Fatalf("invoke_subagent targetSummary = %q, want %q", summary, "research: Security and Correctness Reviewer")
+	}
+
+	_, typeOnly := SanitizeToolArgs("invoke_subagent", map[string]any{
+		"TypeName": "self",
+	}, cfg)
+	if typeOnly != "self" {
+		t.Fatalf("invoke_subagent type-only targetSummary = %q, want %q", typeOnly, "self")
+	}
+
+	_, defSummary := SanitizeToolArgs("define_subagent", map[string]any{
+		"Name": "go-auditor",
+	}, cfg)
+	if defSummary != "go-auditor" {
+		t.Fatalf("define_subagent targetSummary = %q, want %q", defSummary, "go-auditor")
 	}
 }

@@ -25,6 +25,8 @@ import (
 	"github.com/bgeesaman/cagey/internal/trust"
 )
 
+const defaultServerVersion = "0.3.1"
+
 type Options struct {
 	Layout        *paths.Layout
 	Harness       string // agy | claude | codex | omp | pi
@@ -33,6 +35,7 @@ type Options struct {
 	SessionID     string
 	ToolCallID    string
 	UserHome      string
+	Version       string
 }
 
 type Server struct {
@@ -43,6 +46,7 @@ type Server struct {
 	sessionID     string
 	toolCallID    string
 	userHome      string
+	version       string
 }
 
 func New(opts Options) (*Server, error) {
@@ -73,6 +77,10 @@ func New(opts Options) (*Server, error) {
 			os.Getenv("CLAUDE_SESSION_ID"),
 		)
 	}
+	ver := strings.TrimSpace(opts.Version)
+	if ver == "" {
+		ver = defaultServerVersion
+	}
 	return &Server{
 		layout:        layout,
 		harness:       harness,
@@ -81,6 +89,7 @@ func New(opts Options) (*Server, error) {
 		sessionID:     sess,
 		toolCallID:    strings.TrimSpace(opts.ToolCallID),
 		userHome:      opts.UserHome,
+		version:       ver,
 	}, nil
 }
 
@@ -228,7 +237,7 @@ func (s *Server) handleRequest(ctx context.Context, req rpcRequest) rpcResponse 
 				},
 				"serverInfo": map[string]any{
 					"name":    srvName,
-					"version": "0.3.0",
+					"version": firstNonEmpty(s.version, defaultServerVersion),
 				},
 			},
 		}

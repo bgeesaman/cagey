@@ -699,7 +699,7 @@ public struct InspectorView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help("Harness: \(sess.harness)")
+        .help("\(sess.displayName) • \(sess.harness)")
         .contextMenu {
             Button("Inspect Project Trust") {
                 sidebarSelection = item

@@ -171,6 +171,7 @@ type HookPreEvent struct {
 	ExecToken         string               `json:"execToken,omitempty"`
 	LSAddress         string               `json:"lsAddress,omitempty"`
 	CSRFToken         string               `json:"csrfToken,omitempty"`
+	ArtifactDir       string               `json:"artifactDir,omitempty"`
 	RegisterTicketKey string               `json:"registerTicketKey,omitempty"`
 	TicketToolName    string               `json:"ticketToolName,omitempty"`
 	TicketArgsHash    string               `json:"ticketArgsHash,omitempty"`

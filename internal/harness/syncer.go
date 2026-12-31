@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -34,11 +35,14 @@ type ConversationSyncer struct {
 	lsAddress          string
 	csrfToken          string
 	seenConvs          map[string]struct{}
+	agyTranscriptCache map[string]cachedAgyTranscriptFile
+	extraAgyBrainDirs  []string
 	piCache            map[string]cachedPiSessionFile
 	claudeCache        map[string]cachedClaudeSessionFile
 	codexIndexModNano  int64
 	codexIndexSize     int64
 	codexTitles        map[string]string
+	geminiHomeOverride string
 	claudeHomeOverride string
 	codexHomeOverride  string
 	ompHomeOverride    string
@@ -47,6 +51,12 @@ type ConversationSyncer struct {
 	lastLocalSync      time.Time
 	closed             bool
 	wg                 sync.WaitGroup
+}
+
+type cachedAgyTranscriptFile struct {
+	modUnixNano int64
+	size        int64
+	subagents   map[string]string // childConversationID -> formatted "<TypeName>: <Role>" title (may be "" if unnamed)
 }
 
 type cachedClaudeSessionFile struct {
@@ -80,12 +90,50 @@ func NewConversationSyncer(st *store.Store) *ConversationSyncer {
 		client: &http.Client{
 			Timeout: 3 * time.Second,
 		},
-		seenConvs:   make(map[string]struct{}),
-		piCache:     make(map[string]cachedPiSessionFile),
-		claudeCache: make(map[string]cachedClaudeSessionFile),
-		codexTitles: make(map[string]string),
-		lsAddress:   strings.TrimSpace(os.Getenv("ANTIGRAVITY_LS_ADDRESS")),
-		csrfToken:   strings.TrimSpace(os.Getenv("ANTIGRAVITY_CSRF_TOKEN")),
+		seenConvs:          make(map[string]struct{}),
+		agyTranscriptCache: make(map[string]cachedAgyTranscriptFile),
+		piCache:            make(map[string]cachedPiSessionFile),
+		claudeCache:        make(map[string]cachedClaudeSessionFile),
+		codexTitles:        make(map[string]string),
+		lsAddress:          strings.TrimSpace(os.Getenv("ANTIGRAVITY_LS_ADDRESS")),
+		csrfToken:          strings.TrimSpace(os.Getenv("ANTIGRAVITY_CSRF_TOKEN")),
+	}
+}
+
+// SetGeminiHomeForTest overrides `~/.gemini` for Antigravity transcript lookup in unit tests.
+func (c *ConversationSyncer) SetGeminiHomeForTest(geminiHome string) {
+	c.mu.Lock()
+	c.geminiHomeOverride = geminiHome
+	c.mu.Unlock()
+}
+
+// ObserveArtifactDir records a custom Antigravity `brain/` directory observed from a hook's
+// `artifactDirectoryPath` (`<appDataDir>/brain/<conversationId>`).
+func (c *ConversationSyncer) ObserveArtifactDir(convID, artifactDir string) {
+	convID = strings.TrimSpace(convID)
+	artifactDir = strings.TrimSpace(artifactDir)
+	if !isSafeConvDirName(convID) || artifactDir == "" {
+		return
+	}
+	cleanDir := paths.RealPathClean(artifactDir)
+	if filepath.Base(cleanDir) != convID {
+		return
+	}
+	brainDir := filepath.Dir(cleanDir)
+	if filepath.Base(brainDir) != "brain" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, existing := range c.extraAgyBrainDirs {
+		if existing == brainDir {
+			return
+		}
+	}
+	if len(c.extraAgyBrainDirs) >= 16 {
+		c.extraAgyBrainDirs = append(c.extraAgyBrainDirs[1:], brainDir)
+	} else {
+		c.extraAgyBrainDirs = append(c.extraAgyBrainDirs, brainDir)
 	}
 }
 
@@ -153,6 +201,7 @@ func (c *ConversationSyncer) ObserveEndpoint(convID, lsAddress, csrfToken string
 		if curAddr != "" {
 			_ = c.fetchAndApplySingle(ctx, curAddr, curToken, convID)
 		}
+		c.syncAgySubagentTitles(ctx)
 		c.syncClaudeSessions(ctx)
 		c.syncCodexSessions(ctx)
 		c.syncPiStyleSessions(ctx)
@@ -190,6 +239,7 @@ func (c *ConversationSyncer) syncInternal(ctx context.Context, force bool) {
 		c.syncAgySessions(ctx, addr, tok)
 	}
 	if runLocal {
+		c.syncAgySubagentTitles(ctx)
 		c.syncClaudeSessions(ctx)
 		c.syncCodexSessions(ctx)
 		c.syncPiStyleSessions(ctx)
@@ -203,7 +253,11 @@ func (c *ConversationSyncer) syncAgySessions(ctx context.Context, addr, tok stri
 			if cv.ID == "" {
 				continue
 			}
-			_ = c.store.UpdateExistingConversationMetadata(ctx, cv.ID, cv.Annotations.Title, cv.State.Summary, cv.Metadata.ParentConversationID)
+			title := strings.TrimSpace(cv.Annotations.Title)
+			if title == "" && cv.Metadata.ParentConversationID != "" {
+				title = c.lookupAgySubagentTitle(cv.Metadata.ParentConversationID, cv.ID)
+			}
+			_ = c.store.UpdateExistingConversationMetadata(ctx, cv.ID, title, cv.State.Summary, cv.Metadata.ParentConversationID)
 			updatedSet[cv.ID] = struct{}{}
 		}
 	}
@@ -808,7 +862,373 @@ func (c *ConversationSyncer) fetchAndApplySingle(ctx context.Context, addr, toke
 	if id == "" {
 		id = convID
 	}
-	return c.store.UpdateExistingConversationMetadata(ctx, id, conv.Annotations.Title, conv.State.Summary, conv.Metadata.ParentConversationID)
+	title := strings.TrimSpace(conv.Annotations.Title)
+	if title == "" && conv.Metadata.ParentConversationID != "" {
+		title = c.lookupAgySubagentTitle(conv.Metadata.ParentConversationID, id)
+	}
+	return c.store.UpdateExistingConversationMetadata(ctx, id, title, conv.State.Summary, conv.Metadata.ParentConversationID)
+}
+
+var reTranscriptConvID = regexp.MustCompile(`"conversation(?:Id|_id)"\s*:\s*"([A-Za-z0-9_-]{8,128})"`)
+
+// FormatSubagentLabel formats a subagent display title as "<TypeName>: <Role>" when both are
+// present, or whichever field is non-empty, returning "" when neither is set (falling back to
+// conversationId in ComputeDisplayName / CageyUI).
+func FormatSubagentLabel(typeName, role string) string {
+	tn := cleanSingleLineTitle(typeName, 64)
+	rl := cleanSingleLineTitle(role, 96)
+	if tn != "" && rl != "" {
+		return cleanSingleLineTitle(tn+": "+rl, 120)
+	}
+	if tn != "" {
+		return tn
+	}
+	return rl
+}
+
+func isSafeConvDirName(id string) bool {
+	id = strings.TrimSpace(id)
+	if id == "" || id == "." || id == ".." || id == "default" {
+		return false
+	}
+	if strings.Contains(id, "..") || strings.ContainsAny(id, "/\\") {
+		return false
+	}
+	return true
+}
+
+func (c *ConversationSyncer) agyBrainRoots() []string {
+	c.mu.Lock()
+	geminiOv := c.geminiHomeOverride
+	extras := append([]string(nil), c.extraAgyBrainDirs...)
+	c.mu.Unlock()
+
+	var roots []string
+	seen := make(map[string]bool)
+	addRoot := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" || seen[p] {
+			return
+		}
+		seen[p] = true
+		roots = append(roots, p)
+	}
+
+	for i := len(extras) - 1; i >= 0; i-- {
+		addRoot(extras[i])
+	}
+
+	dirs, err := resolveAllHomes(geminiOv, "", "", "", "")
+	if err == nil && strings.TrimSpace(dirs.gemini) != "" {
+		for _, prod := range []string{"antigravity-cli", "antigravity", "antigravity-ide"} {
+			addRoot(filepath.Join(dirs.gemini, prod, "brain"))
+		}
+		if entries, rErr := os.ReadDir(dirs.gemini); rErr == nil {
+			for _, ent := range entries {
+				if ent.IsDir() && strings.HasPrefix(ent.Name(), "antigravity") {
+					addRoot(filepath.Join(dirs.gemini, ent.Name(), "brain"))
+				}
+			}
+		}
+	}
+	return roots
+}
+
+func (c *ConversationSyncer) syncAgySubagentTitles(ctx context.Context) {
+	sessions, err := c.store.ListSessions(ctx, store.ListSessionsFilter{
+		Limit:   50,
+		Harness: "agy",
+	})
+	if err != nil || len(sessions) == 0 {
+		return
+	}
+
+	var untitled []store.SessionSummary
+	parentCandidates := make([]string, 0, len(sessions))
+	seenParents := make(map[string]bool)
+	addParent := func(id string) {
+		id = strings.TrimSpace(id)
+		if !isSafeConvDirName(id) || seenParents[id] {
+			return
+		}
+		seenParents[id] = true
+		parentCandidates = append(parentCandidates, id)
+	}
+
+	for _, sm := range sessions {
+		cid := strings.TrimSpace(sm.ConversationID)
+		if !isSafeConvDirName(cid) {
+			continue
+		}
+		if strings.TrimSpace(sm.Title) == "" {
+			untitled = append(untitled, sm)
+			addParent(sm.ParentConversationID)
+		}
+	}
+	if len(untitled) == 0 {
+		return
+	}
+
+	// Also consider active agy sessions in traffic.db as potential parents when ConversationService
+	// has not yet populated parent_conversation_id on a newly spawned subagent row.
+	for _, sm := range sessions {
+		addParent(sm.ConversationID)
+	}
+
+	roots := c.agyBrainRoots()
+	if len(roots) == 0 {
+		return
+	}
+
+	type resolvedChild struct {
+		parentID string
+		title    string
+	}
+	resolved := make(map[string]resolvedChild)
+	for _, pid := range parentCandidates {
+		subMap := c.readAgyParentSubagents(pid, roots)
+		for childID, title := range subMap {
+			if existing, ok := resolved[childID]; ok && existing.title != "" {
+				continue
+			}
+			resolved[childID] = resolvedChild{
+				parentID: pid,
+				title:    title,
+			}
+		}
+	}
+
+	for _, sm := range untitled {
+		cid := strings.TrimSpace(sm.ConversationID)
+		info, ok := resolved[cid]
+		if !ok {
+			continue
+		}
+		newParent := info.parentID
+		if strings.TrimSpace(sm.ParentConversationID) != "" {
+			newParent = ""
+		}
+		if info.title == "" && newParent == "" {
+			continue
+		}
+		_ = c.store.UpdateExistingConversationMetadata(ctx, cid, info.title, "", newParent)
+	}
+}
+
+func (c *ConversationSyncer) lookupAgySubagentTitle(parentConvID, childConvID string) string {
+	parentConvID = strings.TrimSpace(parentConvID)
+	childConvID = strings.TrimSpace(childConvID)
+	if !isSafeConvDirName(parentConvID) || !isSafeConvDirName(childConvID) {
+		return ""
+	}
+	roots := c.agyBrainRoots()
+	if len(roots) == 0 {
+		return ""
+	}
+	subMap := c.readAgyParentSubagents(parentConvID, roots)
+	return subMap[childConvID]
+}
+
+func (c *ConversationSyncer) readAgyParentSubagents(parentConvID string, roots []string) map[string]string {
+	if !isSafeConvDirName(parentConvID) {
+		return nil
+	}
+	for _, root := range roots {
+		fp := filepath.Join(root, parentConvID, ".system_generated", "logs", "transcript.jsonl")
+		fi, err := os.Stat(fp)
+		if err != nil || fi.IsDir() {
+			continue
+		}
+		modNano := fi.ModTime().UnixNano()
+		sz := fi.Size()
+
+		c.mu.Lock()
+		cached, ok := c.agyTranscriptCache[fp]
+		c.mu.Unlock()
+		if ok && cached.modUnixNano == modNano && cached.size == sz {
+			return cached.subagents
+		}
+
+		parsed, err := parseAgyTranscriptSubagents(fp)
+		if err != nil {
+			continue
+		}
+		c.mu.Lock()
+		c.agyTranscriptCache[fp] = cachedAgyTranscriptFile{
+			modUnixNano: modNano,
+			size:        sz,
+			subagents:   parsed,
+		}
+		c.mu.Unlock()
+		return parsed
+	}
+	return nil
+}
+
+type pendingAgyToolCall struct {
+	isSpawn         bool
+	singleSpawnOnly bool
+	label           string
+}
+
+func parseAgyTranscriptSubagents(fp string) (map[string]string, error) {
+	f, err := os.Open(fp)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	out := make(map[string]string)
+	var pending []pendingAgyToolCall
+	pendingIdx := 0
+
+	reader := bufio.NewReaderSize(f, 64*1024)
+	for {
+		line, readErr := reader.ReadBytes('\n')
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) > 0 {
+			inspectAgyTranscriptLine(trimmed, &pending, &pendingIdx, out)
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
+			return out, readErr
+		}
+	}
+	return out, nil
+}
+
+func inspectAgyTranscriptLine(line []byte, pending *[]pendingAgyToolCall, pendingIdx *int, out map[string]string) {
+	var obj map[string]any
+	if err := json.Unmarshal(line, &obj); err != nil {
+		return
+	}
+	stepType := strings.ToUpper(strings.TrimSpace(asString(obj["type"])))
+	switch stepType {
+	case "PLANNER_RESPONSE":
+		*pending = (*pending)[:0]
+		*pendingIdx = 0
+		rawCalls, ok := obj["tool_calls"].([]any)
+		if !ok {
+			return
+		}
+		for _, rawTC := range rawCalls {
+			tc, ok := rawTC.(map[string]any)
+			if !ok {
+				*pending = append(*pending, pendingAgyToolCall{})
+				continue
+			}
+			name := strings.ToLower(strings.TrimSpace(asString(tc["name"])))
+			args, _ := tc["args"].(map[string]any)
+			switch name {
+			case "invoke_subagent":
+				tn := decodeAgyTranscriptArg(args, "TypeName", "typeName", "type_name")
+				rl := decodeAgyTranscriptArg(args, "Role", "role")
+				*pending = append(*pending, pendingAgyToolCall{
+					isSpawn: true,
+					label:   FormatSubagentLabel(tn, rl),
+				})
+			case "swarm":
+				act := strings.ToLower(decodeAgyTranscriptArg(args, "action", "Action"))
+				nm := decodeAgyTranscriptArg(args, "name", "Name")
+				if act == "add" && nm != "" {
+					*pending = append(*pending, pendingAgyToolCall{
+						isSpawn:         true,
+						singleSpawnOnly: true,
+						label:           FormatSubagentLabel("", nm),
+					})
+				} else {
+					*pending = append(*pending, pendingAgyToolCall{})
+				}
+			default:
+				*pending = append(*pending, pendingAgyToolCall{})
+			}
+		}
+
+	case "USER_INPUT":
+		*pending = (*pending)[:0]
+		*pendingIdx = 0
+
+	case "SYSTEM_MESSAGE", "EPHEMERAL_MESSAGE", "ERROR_MESSAGE", "CHECKPOINT":
+		// Async notifications do not consume a tool-call result slot.
+
+	default:
+		if *pendingIdx >= len(*pending) {
+			return
+		}
+		cur := (*pending)[*pendingIdx]
+		*pendingIdx++
+		if !cur.isSpawn {
+			return
+		}
+		ids := extractSpawnedConvIDs(obj)
+		if len(ids) == 0 {
+			return
+		}
+		if cur.singleSpawnOnly && len(ids) != 1 {
+			return
+		}
+		childID := ids[0]
+		if !isSafeConvDirName(childID) {
+			return
+		}
+		if cur.label != "" || out[childID] == "" {
+			out[childID] = cur.label
+		}
+	}
+}
+
+func decodeAgyTranscriptArg(args map[string]any, keys ...string) string {
+	if len(args) == 0 {
+		return ""
+	}
+	for _, k := range keys {
+		raw, exists := args[k]
+		if !exists || raw == nil {
+			continue
+		}
+		s, ok := raw.(string)
+		if !ok {
+			continue
+		}
+		s = strings.TrimSpace(s)
+		if len(s) >= 2 && strings.HasPrefix(s, "\"") && strings.HasSuffix(s, "\"") {
+			var unquoted string
+			if err := json.Unmarshal([]byte(s), &unquoted); err == nil {
+				s = strings.TrimSpace(unquoted)
+			}
+		}
+		if s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+func extractSpawnedConvIDs(obj map[string]any) []string {
+	var ids []string
+	seen := make(map[string]bool)
+	addID := func(v string) {
+		v = strings.TrimSpace(v)
+		if v == "" || seen[v] {
+			return
+		}
+		seen[v] = true
+		ids = append(ids, v)
+	}
+	for _, k := range []string{"conversationId", "conversation_id", "subagentConversationId"} {
+		addID(asString(obj[k]))
+	}
+	if content := asString(obj["content"]); content != "" {
+		matches := reTranscriptConvID.FindAllStringSubmatch(content, -1)
+		for _, m := range matches {
+			if len(m) >= 2 {
+				addID(m[1])
+			}
+		}
+	}
+	return ids
 }
 
 func (c *ConversationSyncer) callListConversations(ctx context.Context, addr, token string) ([]agyConversation, error) {
