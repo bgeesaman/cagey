@@ -33,16 +33,21 @@ When testing local Go or `CageyUI` changes without cutting a release:
    - Either commit feature work on `main` beforehand, or pass `--commit-all` to `scripts/release.sh` to fold uncommitted working-tree changes directly into the `Release vX.Y.Z` commit after `make lint test smoke` passes (do not bump version numbers manually — `scripts/release.sh` bumps both `cmd/cagey/main.go` and `internal/mcpserver/mcpserver.go`).
 2. **Confirm version and one-line summary** (if the user didn't specify `X.Y.Z`):
    - Propose the next semver (`patch` for bugfixes/small polish, `minor` for new features) and a short summary line.
-3. **Run preflight verification (`--check`)**:
+3. **Run preflight verification (`--check`, on host for nested Seatbelt `smoke_e2e.sh`)**:
    ```bash
    ./scripts/release.sh --commit-all --check <X.Y.Z>
    ```
-   Runs git cleanliness checks, `make lint test`, and `./scripts/smoke_e2e.sh` without mutating files or pushing. (Splitting `--check` from `--skip-tests` also keeps each synchronous `request_host_command` call well under the 300s RPC timeout and puts YubiKey/SSH signing taps right at the start of the publish step.)
-4. **Publish the release and upgrade Homebrew**:
+   Runs git cleanliness checks, `make lint test`, and `./scripts/smoke_e2e.sh` without mutating files or pushing.
+4. **Publish the release and tap update (inside the sandbox, NOT `request_host_command`)**:
    ```bash
-   ./scripts/release.sh --commit-all --skip-tests --summary "<concise summary>" <X.Y.Z>
+   ./scripts/release.sh --commit-all --skip-tests --no-brew --summary "<concise summary>" <X.Y.Z>
    ```
-   *(Omit `--commit-all` if feature commits were already committed beforehand; optional `--notes-file <path>` attaches multi-bullet release notes to both the release commit/tag and the GitHub Release; `--no-brew` skips the local `brew upgrade`.)*
+   Running this step inside `cagey`'s sandbox keeps every `git commit`, `git tag`, and `git push` on `cagey`'s filtered `ssh-agent` proxy so `CageyUI`'s native hardware-tap HUD shows for each key touch. *(Omit `--commit-all` if feature commits were already committed beforehand; optional `--notes-file <path>` attaches multi-bullet release notes to both the release commit/tag and the GitHub Release.)*
+5. **Upgrade local Homebrew install and restart daemon (on host)**:
+   ```bash
+   ./scripts/release.sh --brew-only
+   ```
+   Cleans any unlinked local-dev binaries, runs `brew upgrade bgeesaman/tap/cagey`, and schedules a detached `cagey daemon restart`.
 
 ### What `scripts/release.sh` verifies and performs
 - Checks `cagey` and `../homebrew-tap` are on clean `main` branches and `vX.Y.Z` does not exist.

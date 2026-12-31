@@ -21,6 +21,7 @@ COMMIT_ALL=0
 SKIP_TESTS=0
 SKIP_SMOKE=0
 NO_BREW=0
+BREW_ONLY=0
 SUMMARY=""
 NOTES_FILE=""
 TAP_DIR="${TAP_DIR:-${ROOT_DIR}/../homebrew-tap}"
@@ -29,6 +30,7 @@ RAW_VERSION=""
 usage() {
   cat >&2 <<'EOF'
 Usage: ./scripts/release.sh [options] <X.Y.Z>
+       ./scripts/release.sh --brew-only
 
 Options:
   --check              Run preflight git, lint, test, and smoke checks without modifying files or pushing
@@ -39,6 +41,7 @@ Options:
   --skip-tests         Skip `make lint test` & smoke during release (use right after `--check` passes)
   --skip-smoke         Skip ./scripts/smoke_e2e.sh during preflight
   --no-brew            Skip local `brew upgrade` and daemon restart after pushing tap
+  --brew-only          Only run local `brew upgrade bgeesaman/tap/cagey` and detached daemon restart
 EOF
   exit 2
 }
@@ -64,6 +67,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --no-brew)
       NO_BREW=1
+      shift
+      ;;
+    --brew-only)
+      BREW_ONLY=1
       shift
       ;;
     --summary)
@@ -98,6 +105,35 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+upgrade_local_brew() {
+  if ! command -v brew >/dev/null 2>&1; then
+    echo "Error: brew not found in PATH" >&2
+    exit 1
+  fi
+  echo "==> [6/6] Upgrading local Homebrew package and scheduling daemon restart"
+  local brew_prefix target bin_name
+  brew_prefix="$(brew --prefix)"
+  for bin_name in cagey cagey-ui; do
+    target="${brew_prefix}/bin/${bin_name}"
+    if [[ -f "${target}" && ! -L "${target}" ]]; then
+      rm -f "${target}"
+    fi
+  done
+  brew update >/dev/null || true
+  if brew list --versions cagey >/dev/null 2>&1; then
+    brew upgrade bgeesaman/tap/cagey || brew reinstall bgeesaman/tap/cagey
+    brew link --overwrite cagey >/dev/null 2>&1 || true
+  fi
+  if [[ -x "${brew_prefix}/bin/cagey" ]]; then
+    (sleep 0.25 && "${brew_prefix}/bin/cagey" daemon restart) >/dev/null 2>&1 </dev/null &
+  fi
+}
+
+if [[ "${BREW_ONLY}" -eq 1 ]]; then
+  upgrade_local_brew
+  exit 0
+fi
 
 [[ -n "${RAW_VERSION}" ]] || usage
 
@@ -194,22 +230,12 @@ if [[ -n "${SUMMARY}" ]]; then
   COMMIT_TITLE="Release ${TAG}: ${SUMMARY}"
 fi
 
-notify_hw_key_if_headless() {
-  local msg="$1"
-  if [[ ! -t 2 ]] && command -v osascript >/dev/null 2>&1; then
-    if [[ "$(git config --bool commit.gpgsign 2>/dev/null || echo false)" == "true" ]]; then
-      osascript -e "display notification \"${msg}\" with title \"cagey release (${TAG})\"" >/dev/null 2>&1 || true
-    fi
-  fi
-}
-
 echo "==> [4/6] Committing, tagging ${TAG}, and pushing to origin"
 if [[ "${COMMIT_ALL}" -eq 1 ]]; then
   git add -A
 else
   git add cmd/cagey/main.go internal/mcpserver/mcpserver.go
 fi
-notify_hw_key_if_headless "Touch your hardware SSH key to sign commit, tag ${TAG}, and push"
 if [[ -n "${NOTES_FILE}" ]]; then
   COMMIT_MSG_TMP="$(mktemp "${TMPDIR:-/tmp}/cagey-relmsg.XXXXXX")"
   trap 'rm -f "${COMMIT_MSG_TMP}"' EXIT
@@ -223,9 +249,7 @@ else
   git commit -m "${COMMIT_TITLE}"
 fi
 
-notify_hw_key_if_headless "Touch hardware key (2/4): sign tag ${TAG}"
 git tag -a "${TAG}" -m "${COMMIT_TITLE}"
-notify_hw_key_if_headless "Touch hardware key (3/4): push cagey ${TAG}"
 git push origin main "${TAG}"
 
 if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
@@ -279,27 +303,11 @@ formula_path.write_text(src, encoding="utf-8")
 PY
 
 git -C "${TAP_DIR}" add Formula/cagey.rb
-notify_hw_key_if_headless "Touch hardware key (4/4): sign & push homebrew-tap (${VERSION})"
 git -C "${TAP_DIR}" commit -m "cagey ${VERSION}"
 git -C "${TAP_DIR}" push origin main
 
 if [[ "${NO_BREW}" -eq 0 ]] && command -v brew >/dev/null 2>&1; then
-  echo "==> [6/6] Upgrading local Homebrew package and scheduling daemon restart"
-  BREW_PREFIX="$(brew --prefix)"
-  for bin_name in cagey cagey-ui; do
-    target="${BREW_PREFIX}/bin/${bin_name}"
-    if [[ -f "${target}" && ! -L "${target}" ]]; then
-      rm -f "${target}"
-    fi
-  done
-  brew update >/dev/null || true
-  if brew list --versions cagey >/dev/null 2>&1; then
-    brew upgrade bgeesaman/tap/cagey || brew reinstall bgeesaman/tap/cagey
-    brew link --overwrite cagey >/dev/null 2>&1 || true
-  fi
-  if [[ -x "${BREW_PREFIX}/bin/cagey" ]]; then
-    (sleep 0.25 && "${BREW_PREFIX}/bin/cagey" daemon restart) >/dev/null 2>&1 </dev/null &
-  fi
+  upgrade_local_brew
 fi
 
 echo "Released cagey ${TAG} (sha256=${SHA256}) and updated homebrew-tap."
