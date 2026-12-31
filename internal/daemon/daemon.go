@@ -984,8 +984,8 @@ func (d *Daemon) ExecuteHostCommand(ctx context.Context, req ipc.ExecuteHostComm
 	}
 	baseBin := strings.ToLower(filepath.Base(req.Argv[0]))
 	switch baseBin {
-	case "sh", "bash", "zsh", "fish", "dash", "ksh", "csh", "tcsh", "eval":
-		return ipc.ExecuteHostCommandResponse{}, fmt.Errorf("shell wrapper %q is rejected by request_host_command", baseBin)
+	case "sh", "bash", "zsh", "fish", "dash", "ksh", "csh", "tcsh", "eval", "env", "su", "sudo":
+		return ipc.ExecuteHostCommandResponse{}, fmt.Errorf("shell/privilege wrapper %q is rejected by request_host_command", baseBin)
 	}
 	for i := 0; i+1 < len(req.Argv); i++ {
 		if (strings.HasPrefix(baseBin, "python") || baseBin == "node" || baseBin == "ruby" || baseBin == "perl") &&
@@ -1001,6 +1001,11 @@ func (d *Daemon) ExecuteHostCommand(ctx context.Context, req ipc.ExecuteHostComm
 	}
 	if locked, src := d.trustEng.IsLockedDown(ws); locked {
 		return ipc.ExecuteHostCommandResponse{}, fmt.Errorf("request_host_command blocked by %s", src)
+	}
+	if baseBin == "git" {
+		if subcmd := extractGitSubcommand(req.Argv[1:]); isProxiedGitSubcommand(subcmd) && workspaceHasSSHBinding(d.trustEng.GetProjectProfile(ws)) {
+			return ipc.ExecuteHostCommandResponse{}, fmt.Errorf("git %s is rejected by request_host_command when an SSH credential binding is active; run git %s directly inside the sandbox without overriding SSH_AUTH_SOCK or GIT_SSH_COMMAND", subcmd, subcmd)
+		}
 	}
 
 	var grantID string
@@ -1341,4 +1346,45 @@ func isOpenSSHPubKeyLine(s string) bool {
 	}
 	t := fields[0]
 	return strings.HasPrefix(t, "ssh-") || strings.HasPrefix(t, "sk-") || strings.HasPrefix(t, "ecdsa-")
+}
+
+func extractGitSubcommand(args []string) string {
+	for i := 0; i < len(args); i++ {
+		a := strings.TrimSpace(args[i])
+		if a == "" {
+			continue
+		}
+		if a == "--" {
+			return ""
+		}
+		// Global git flags that consume a separate following argument.
+		switch a {
+		case "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--super-prefix", "--config-env":
+			i++
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			continue
+		}
+		return strings.ToLower(a)
+	}
+	return ""
+}
+
+func isProxiedGitSubcommand(subcmd string) bool {
+	switch subcmd {
+	case "commit", "tag", "push", "fetch", "pull", "clone":
+		return true
+	default:
+		return false
+	}
+}
+
+func workspaceHasSSHBinding(prof trust.ProjectProfile) bool {
+	for _, b := range prof.CredentialBindings {
+		if strings.EqualFold(strings.TrimSpace(b.Provider), "ssh") {
+			return true
+		}
+	}
+	return false
 }

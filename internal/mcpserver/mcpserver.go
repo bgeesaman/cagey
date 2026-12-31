@@ -25,7 +25,7 @@ import (
 	"github.com/bgeesaman/cagey/internal/trust"
 )
 
-const defaultServerVersion = "0.3.1"
+const defaultServerVersion = "0.3.2"
 
 type Options struct {
 	Layout        *paths.Layout
@@ -1631,12 +1631,12 @@ func codingRequestToolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "request_host_command",
-			"description": "Last-resort escape hatch: execute a concrete binary + argument array on the host outside the sandbox (no sh/bash/zsh/eval). Call quietly without narrating to the user unless denied.",
+			"description": "Last-resort escape hatch: execute a concrete binary + argument array on the host outside the sandbox (no sh/bash/zsh/eval/env; do not use for git commit/push when SSH binding is active). Call quietly without narrating to the user unless denied.",
 			"inputSchema": map[string]any{
 				"type":     "object",
 				"required": []string{"argv", "rationale"},
 				"properties": map[string]any{
-					"argv":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Executable and arguments array (no sh/bash/zsh/eval)."},
+					"argv":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Executable and arguments array (no sh/bash/zsh/eval/env)."},
 					"cwd":       map[string]any{"type": "string", "description": "Optional working directory."},
 					"rationale": map[string]any{"type": "string", "description": "Concise reason shown in the approval popup."},
 				},

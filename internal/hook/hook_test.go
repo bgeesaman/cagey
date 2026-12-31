@@ -246,6 +246,8 @@ func TestHookContractsAllFiveHarnesses(t *testing.T) {
 		{"mcp__cagey__request_network_access", map[string]any{"host": "*.com", "methods": []any{"GET"}, "rationale": "too broad"}},
 		{"mcp__cagey__request_sandbox_mount", map[string]any{"path": fakeHome, "mode": "read-only", "rationale": "whole home"}},
 		{"mcp__cagey__request_host_command", map[string]any{"argv": []any{"bash", "-c", "id"}, "rationale": "shell wrapper"}},
+		{"mcp__cagey__request_host_command", map[string]any{"argv": []any{"/usr/bin/env", "SSH_AUTH_SOCK=" + filepath.Join(fakeHome, ".ssh/agent.sock"), "git", "push"}, "rationale": "env wrapper"}},
+		{"mcp__cagey__request_host_command", map[string]any{"argv": []any{"git", "--config-env=KEY=" + filepath.Join(fakeHome, ".ssh/id_ed25519")}, "rationale": "key=path crown jewel"}},
 	} {
 		res := runHook("claude", map[string]any{
 			"hook_event_name": "PreToolUse",

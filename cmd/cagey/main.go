@@ -24,7 +24,7 @@ import (
 
 // Optional subcommand hooks wired as M2 and M3 packages are added.
 var (
-	version         = "0.3.1"
+	version         = "0.3.2"
 	subcommandHooks = map[string]func([]string) error{}
 	daemonAttachFns []func(*daemon.Daemon) error
 )

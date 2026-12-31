@@ -15,7 +15,8 @@ Shell commands run inside ` + "`cagey exec`" + `.
 - **Network (` + "`403`" + `):** Call ` + "`request_network_access(host, methods, path, rationale)`" + ` with concrete HTTP methods (never ` + "`*`" + `) and ` + "`path: \"/**\"`" + ` by default.
 - **Caches & localhost tests:** Call ` + "`request_sandbox_mount(path, mode, rationale)`" + ` for external build caches (` + "`~/go`" + `, ` + "`~/.cargo`" + `, etc.) or ` + "`request_localhost_access(mode, ports, rationale)`" + ` for ` + "`127.0.0.1`" + ` test listeners.
 - **Credentials & ` + "`.env*`" + `:** Raw ` + "`~/.ssh`" + `, ` + "`~/.aws`" + `, ` + "`~/.config/gcloud`" + `, and ` + "`.env*`" + ` are blocked. Call ` + "`request_credential_binding(provider, profile, hosts, methods, path, rationale)`" + ` (` + "`gcloud`" + `, ` + "`aws`" + `, ` + "`gh`" + `, ` + "`dotenv`" + `, ` + "`command`" + `, ` + "`ssh`" + `); ` + "`hosts`" + ` merges additively and passing ` + "`methods`" + ` (e.g. ` + "`[\"GET\"]`" + `) grants network access in the same prompt.
-- **Host commands (last resort):** Call ` + "`request_host_command(argv, cwd, rationale)`" + ` with a concrete binary and argument array (no ` + "`sh`" + `/` + "`bash`" + `/` + "`zsh`" + `/` + "`eval`" + `).
+- **Git & SSH:** Run ` + "`git commit`" + `/` + "`git push`" + ` directly inside the sandbox without overriding ` + "`SSH_AUTH_SOCK`" + ` or ` + "`GIT_SSH_COMMAND`" + ` (so ` + "`cagey`" + `'s filtered ` + "`ssh-agent`" + ` proxy and hardware-tap HUD handle signing and transport). If SSH is unbound, call ` + "`request_credential_binding(provider=\"ssh\", ...)`" + ` rather than ` + "`request_host_command`" + `.
+- **Host commands (last resort):** Call ` + "`request_host_command(argv, cwd, rationale)`" + ` with a concrete binary and argument array (no ` + "`sh`" + `/` + "`bash`" + `/` + "`zsh`" + `/` + "`eval`" + `/` + "`env`" + `).
 <!-- cagey:end -->`
 
 const AgySkillMarkdown = `---

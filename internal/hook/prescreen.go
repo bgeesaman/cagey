@@ -252,7 +252,7 @@ func PreScreenRequestTool(
 		}
 		baseBin := strings.ToLower(filepath.Base(strings.TrimSpace(argv[0])))
 		switch baseBin {
-		case "sh", "bash", "zsh", "fish", "dash", "ksh", "csh", "tcsh", "eval", "su", "sudo":
+		case "sh", "bash", "zsh", "fish", "dash", "ksh", "csh", "tcsh", "eval", "env", "su", "sudo":
 			return "", fmt.Sprintf("request_host_command rejects shell/privilege wrapper %q; pass the concrete target binary and arguments directly.", baseBin)
 		}
 		for i := 0; i < len(argv); i++ {
@@ -262,12 +262,20 @@ func PreScreenRequestTool(
 				return "", fmt.Sprintf("request_host_command rejects inline eval flag %q on %s.", a, baseBin)
 			}
 		}
-		// Ensure argv arguments don't directly read crown jewels
+		// Ensure argv arguments don't directly read crown jewels (including KEY=/path or --flag=KEY=/path forms)
 		for _, tok := range argv[1:] {
-			if strings.HasPrefix(tok, "/") || strings.HasPrefix(tok, "~") {
-				resolved := resolveAgainst(tok, workspacePath)
-				if isCJ, cj := trust.IsCrownJewelPath(resolved, userHome, layout); isCJ {
-					return "", fmt.Sprintf("request_host_command denied: argument touches protected crown-jewel path %s", cj)
+			candidates := []string{tok}
+			for _, part := range strings.Split(tok, "=") {
+				if part != "" && part != tok {
+					candidates = append(candidates, part)
+				}
+			}
+			for _, cand := range candidates {
+				if strings.HasPrefix(cand, "/") || strings.HasPrefix(cand, "~") {
+					resolved := resolveAgainst(cand, workspacePath)
+					if isCJ, cj := trust.IsCrownJewelPath(resolved, userHome, layout); isCJ {
+						return "", fmt.Sprintf("request_host_command denied: argument touches protected crown-jewel path %s", cj)
+					}
 				}
 			}
 		}
